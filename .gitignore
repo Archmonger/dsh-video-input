@@ -1,0 +1,4 @@
+node_modules/
+# host-specific native shim (symlink created at install time if desired)
+vendor/sherpa-onnx-linux-x64
+*.log

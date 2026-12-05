@@ -1,0 +1,43 @@
+{
+  "name": "dsh-watch-video",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "description": "watch_video_file: let DSH agents actually watch video files — evenly sampled frames become real image blocks, and the audio track is transcribed locally (SenseVoice) into timestamped text.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "video",
+    "video-input",
+    "transcription",
+    "sensevoice",
+    "ffmpeg",
+    "sherpa-onnx"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archmonger/dsh-watch-video.git"
+  },
+  "files": [
+    "index.js",
+    "watch-core.js",
+    "cordis.patch.yml",
+    "vendor/sherpa-onnx-node",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "optionalDependencies": {
+    "sherpa-onnx-node": "^1.13.8"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

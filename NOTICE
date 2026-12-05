@@ -1,0 +1,11 @@
+This project vendors the Node.js API wrapper of sherpa-onnx
+(https://github.com/csukuangfj/sherpa-onnx), version 1.13.8,
+at vendor/sherpa-onnx-node/ .
+
+The vendored wrapper is licensed under the Apache License 2.0:
+
+  Copyright (c) The next-gen Kaldi project authors
+
+It is used purely as a loader shim for the native sherpa-onnx
+runtime resolved at runtime from npm or the host application bundle.
+See vendor/sherpa-onnx-node/package.json for the upstream metadata.

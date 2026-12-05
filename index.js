@@ -1,0 +1,310 @@
+// dsh-watch-video — let harness agents "watch" video files with the model's own eyes.
+//
+// Design:
+// - ffprobe reads metadata; ffmpeg samples evenly spaced frames as JPEG.
+// - Each frame is stored via the host attachments service and rendered as a
+//   native {type:'image'} content block, so the *running* vision-capable model
+//   (e.g. Qwen-VL) sees the frames directly — the model "watches" the video.
+// - Audio: the harness wire transports only text+image to providers, so audio
+//   cannot be delivered natively. The plugin therefore decodes audio with
+//   ffmpeg and transcribes it with the LOCAL SenseVoice runtime bundled inside
+//   this plugin (sherpa-onnx + models already installed by DSH dictation; no
+//   cloud, no other LLM). Set config.transcribeAudio=false to opt out.
+//
+// The harness model layer only transports text+image blocks to providers
+// (dsh-llm-pi-ai userContent(): only "text" and "image" cases; unknown block
+// types are dropped), so image blocks are the only way media reaches the eyes,
+// and that is exactly what vision models are best at.
+
+import path from "node:path";
+import {
+  probe,
+  sampleTimes,
+  parseAt,
+  scaleFilter,
+  grabFrameWith,
+  extractAudio,
+  transcribeWav,
+  defaultModelPaths,
+  assertReadableFile,
+} from "./watch-core.js";
+
+let defineTool = null;
+try {
+  ({ defineTool } = await import("@deepseek-ai/dsh-tools"));
+} catch {
+  // Host without the tools seam: plugin degrades to a no-op.
+}
+
+function guarded(fn) {
+  try {
+    fn();
+  } catch (err) {
+    console.error("[watch-video] registration failed:", err?.message ?? err);
+  }
+}
+
+// Minimal JPEG SOF dimension reader (ffmpeg mjpeg is baseline): returns {width,height} or null.
+function jpegDims(buf) {
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) { i++; continue; }
+    const marker = buf[i + 1];
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+    }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+    const len = buf.readUInt16BE(i + 2);
+    i += 2 + len;
+  }
+  return null;
+}
+
+const fmtT = (t) => {
+  const s = Math.max(0, Math.floor(t));
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  return `${m}:${String(sec).padStart(2, "0")}`;
+};
+
+const OUTPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    path: { type: "string" },
+    durationSeconds: { type: "number" },
+    width: { type: "number" },
+    height: { type: "number" },
+    fps: { type: "number" },
+    videoCodec: { type: "string" },
+    hasAudio: { type: "boolean" },
+    audioCodec: { type: "string" },
+    frames: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          timeSeconds: { type: "number" },
+          attachmentId: { type: "string" },
+          mediaType: { type: "string" },
+          bytes: { type: "number" },
+          width: { type: "number" },
+          height: { type: "number" },
+        },
+        required: ["timeSeconds", "attachmentId", "mediaType", "bytes", "width", "height"],
+      },
+    },
+    audioNote: { type: "string" },
+    transcriptSeconds: { type: "number" },
+    transcript: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          start: { type: "number" },
+          end: { type: "number" },
+          text: { type: "string" },
+        },
+        required: ["start", "end", "text"],
+      },
+    },
+  },
+  required: ["path", "durationSeconds", "frames"],
+};
+
+async function watchVideo(ctx, cfg, args, exec) {
+  const attachments = ctx.get("attachments");
+  if (!attachments) throw new Error("attachments service unavailable");
+
+  const raw = String(args.path ?? "").trim();
+  if (!raw) throw new Error("path is required");
+  const file = path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
+  assertReadableFile(file);
+
+  const meta = await probe(cfg.ffprobePath ?? "ffprobe", file, exec.signal);
+  if (!meta.videoCodec && !meta.hasAudio) throw new Error(`no media streams found in ${file}`);
+
+  const maxFrames = Math.min(Math.max(1, Number(args.max_frames ?? cfg.maxFrames ?? 16)), 32);
+  const frameWidth = Math.min(Math.max(256, Number(args.frame_width ?? cfg.frameWidth ?? 1024)), 1920);
+
+  let times;
+  if (typeof args.at === "string" && args.at.trim().length > 0) {
+    times = parseAt(args.at, meta.duration, maxFrames);
+  } else if (args.interval_seconds != null) {
+    const iv = Math.max(0.1, Number(args.interval_seconds));
+    const n = Math.min(maxFrames, Math.max(1, Math.floor(meta.duration / iv)));
+    times = sampleTimes(meta.duration, { maxFrames: n, intervalSeconds: iv });
+  } else {
+    times = sampleTimes(meta.duration, { maxFrames, intervalSeconds: Math.max(0.1, meta.duration / maxFrames) });
+  }
+
+  const vf = scaleFilter(meta.width || frameWidth, meta.height || frameWidth, frameWidth);
+  const frames = [];
+  for (const t of times) {
+    if (exec.signal?.aborted) break;
+    try {
+      const jpeg = await grabFrameWith(cfg.ffmpegPath ?? "ffmpeg", file, t, vf, exec.signal);
+      if (!jpeg || jpeg.length < 1024) continue;
+      const ref = await attachments.saveImage({
+        data: jpeg,
+        mediaType: "image/jpeg",
+        name: `watch-video-${Math.round(t * 100) / 100}.jpg`,
+      });
+      const dims = jpegDims(jpeg) ?? { width: meta.width, height: meta.height };
+      frames.push({
+        timeSeconds: Math.round(t * 100) / 100,
+        attachmentId: ref.attachmentId,
+        mediaType: ref.mediaType ?? "image/jpeg",
+        bytes: ref.bytes ?? jpeg.length,
+        width: ref.width ?? dims.width,
+        height: ref.height ?? dims.height,
+      });
+    } catch (err) {
+      if (exec.signal?.aborted) break;
+      // A single bad seek should not kill the whole viewing.
+      continue;
+    }
+  }
+  if (frames.length === 0) throw new Error("ffmpeg produced no frames from this video");
+
+  const result = {
+    path: file,
+    durationSeconds: Math.round(meta.duration * 100) / 100,
+    width: meta.width,
+    height: meta.height,
+    fps: meta.fps,
+    videoCodec: meta.videoCodec,
+    hasAudio: meta.hasAudio,
+    frames,
+  };
+
+  if (meta.hasAudio) {
+    result.audioCodec = meta.audioCodec;
+    const wantAsr = args.transcribe === true || (args.transcribe !== false && cfg.transcribeAudio !== false);
+    if (wantAsr) {
+      try {
+        const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", file, cfg.maxAudioSeconds ?? 300, exec.signal);
+        const models = defaultModelPaths(cfg);
+        if (models.model) {
+          const asr = await transcribeWav(wav, {
+            language: cfg.language ?? "auto",
+            model: models.model,
+            vadModel: models.vad,
+            threads: cfg.asrThreads ?? 2,
+          });
+          result.transcript = asr.segments.map((s) => ({
+            start: Math.round(s.start * 100) / 100,
+            end: Math.round(s.end * 100) / 100,
+            text: s.text,
+          }));
+          result.transcriptSeconds = asr.inferenceSeconds;
+        } else {
+          result.audioNote = "audio present; local ASR model not found under ~/.dsh/speech-to-text (enable DSH dictation once, or set config.modelDirectory)";
+        }
+      } catch (err) {
+        result.audioNote = `audio present; transcription skipped: ${err?.message ?? err}`;
+      }
+    }
+    if (!result.audioNote && !result.transcript) {
+      result.audioNote =
+        "audio track present but not transcribed (ASR disabled): the harness transports only text+image to the model; pass transcribe=true to override";
+    }
+  } else {
+    result.audioNote = "no audio track";
+  }
+  return result;
+}
+
+function render(_args, value) {
+  const v = value;
+  const parts = [];
+  const head =
+    `WATCHED ${v.path}\n` +
+    `duration=${fmtT(v.durationSeconds)} (${v.durationSeconds}s) ` +
+    `${v.width ?? "?"}x${v.height ?? "?"} ${v.fps ? Math.round(v.fps * 100) / 100 + "fps " : ""}` +
+    `${v.videoCodec ? v.videoCodec + " " : ""}| frames=${v.frames.length}` +
+    (v.hasAudio ? ` | audio=${v.audioCodec ?? "yes"}` : " | audio=none");
+  parts.push({ type: "text", text: head });
+  for (const f of v.frames) {
+    parts.push({ type: "text", text: `[frame ${fmtT(f.timeSeconds)} @ ${f.timeSeconds}s — ${f.width}x${f.height} jpeg]` });
+    parts.push({
+      type: "image",
+      attachment: {
+        attachmentId: f.attachmentId,
+        mediaType: f.mediaType,
+        bytes: f.bytes,
+        width: f.width,
+        height: f.height,
+      },
+    });
+  }
+  if (v.transcript?.length) {
+    const lines = v.transcript.map((s) => `[${fmtT(s.start)}-${fmtT(s.end)}] ${s.text}`).join("\n");
+    parts.push({ type: "text", text: `AUDIO TRANSCRIPT (local ASR):\n${lines}` });
+  } else if (v.audioNote) {
+    parts.push({ type: "text", text: `AUDIO: ${v.audioNote}` });
+  }
+  return parts;
+}
+
+export default function apply(ctx, config = {}) {
+  const cfg = config ?? {};
+  if (!defineTool) {
+    console.warn("[watch-video] @deepseek-ai/dsh-tools not available; tool not registered");
+    return;
+  }
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["attachments"], (ictx) => {
+      guarded(() =>
+        ictx.tools.register(
+          defineTool({
+            name: "watch_video_file",
+            description:
+              "Watch a video file: extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly with your own vision, plus container metadata (duration, resolution, codecs). When the file has audio, it is transcribed with the local on-device SenseVoice engine and returned as timestamped transcript text (pass transcribe=false to skip). Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.",
+            parameters: {
+              path: { type: "string", required: true, description: "Video file path (absolute, or relative to the workspace)." },
+              at: { type: "string", description: 'Optional explicit timestamps, comma separated seconds, e.g. "0,12.5,58".' },
+              interval_seconds: { type: "number", description: "Optional fixed sampling interval in seconds." },
+              max_frames: { type: "number", description: "Max frames to return (1-32, default 16)." },
+              frame_width: { type: "number", description: "Longest-edge frame width px (256-1920, default 1024)." },
+              transcribe: { type: "boolean", description: "Override audio transcription (default: on when audio exists and local model is installed)." },
+            },
+            output: {
+              schema: OUTPUT_SCHEMA,
+              render,
+            },
+            presentCall: (args) => ({
+              card: "generic",
+              title: `Watch video ${String(args.path ?? "").split("/").pop()}`,
+              kind: "read",
+              locations: [{ path: String(args.path ?? "") }],
+            }),
+            execute: (args, exec) => watchVideo(ictx, cfg, args, exec),
+          }),
+        ),
+      );
+    });
+  } else {
+    // No injection seam: try a direct register against a tools-aware ctx.
+    guarded(() =>
+      ctx.tools?.register(
+        defineTool({
+          name: "watch_video_file",
+          description:
+            "Watch a video file via frame extraction rendered as images the model sees directly. Parameters: path (required), at, interval_seconds, max_frames, frame_width.",
+          parameters: {
+            path: { type: "string", required: true, description: "Video file path." },
+            at: { type: "string", description: "Explicit timestamps, comma separated seconds." },
+            interval_seconds: { type: "number", description: "Fixed sampling interval." },
+            max_frames: { type: "number", description: "Max frames (1-32)." },
+            frame_width: { type: "number", description: "Longest-edge width px." },
+          },
+          output: { schema: OUTPUT_SCHEMA, render },
+          execute: (args, exec) => watchVideo(ctx, cfg, args, exec),
+        }),
+      ),
+    );
+  }
+}
+
+apply.inject = ["tools"];
