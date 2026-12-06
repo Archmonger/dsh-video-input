@@ -361,7 +361,15 @@ export function createBasaltAdapter(deps) {
               state.block.id = call.id;
             }
             if (typeof call.function?.name === "string" && call.function.name.length > 0) {
-              state.name += call.function.name;
+              // The name may already have been captured at state creation above.
+              // Only append when it is genuinely incremental (not a re-send of the
+              // full name, which basalt/llama.cpp does on the first chunk).
+              const chunkName = call.function.name;
+              if (state.name.length === 0) {
+                state.name = chunkName;
+              } else if (chunkName !== state.name && !state.name.endsWith(chunkName)) {
+                state.name += chunkName;
+              }
               state.block.name = state.name;
             }
             const args = call.function?.arguments;
