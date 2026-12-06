@@ -1,12 +1,12 @@
 # dsh-watch-video
 
-A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video_file` tool: one call **watches** a video — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text when frames mode is used.
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video_file` tool: one call **watches** a video — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes like basalt sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
 
 ## Two modes, chosen automatically
 
 The tool inspects the *active route* before doing anything:
 
-- **video mode** — the route is the plugin's own provider (`basalt` by default) and its model advertises `input_modalities` containing `video`. The file is sent as a native video part (`fps` / `max_frames` control sampling). No frame extraction, no transcription; the model ingests the video itself.
+- **video mode** — the route is the plugin's own provider (`basalt` by default) and its model advertises `input_modalities` containing `video`. The file is sent as a native video part (`fps` / `max_frames` control sampling). No frame extraction; the model ingests the video frames itself. Because basalt samples frames only and cannot hear the audio track, the audio is transcribed locally with SenseVoice and delivered as a timestamped text transcript alongside the video (disable per-call with `transcribe: false`, or globally with `transcribeAudio: false`).
 - **frames mode** — every other route. Evenly spaced frames (or `at` / `interval_seconds`) are returned as real `{type:'image'}` blocks, and the audio track is decoded with ffmpeg and transcribed on-device by [SenseVoice](https://github.com/FunAudioLLM/SenseVoice).
 
 Both modes return container metadata (duration, resolution, fps, codecs) and set `mode` in the result so the caller knows which path ran.
@@ -88,7 +88,7 @@ watch_video_file path=/path/to/clip.mp4 max_frames=8
 | `max_frames` | number | 16 | 1–32 in frames mode, 1–128 in video mode |
 | `frame_width` | number | 1024 | longest edge, 256–1920 px (frames mode) |
 | `fps` | number | 2 | video-mode sampling rate, 0.1–10 |
-| `transcribe` | boolean | on in frames mode, off in video mode | force audio transcription for this call |
+| `transcribe` | boolean | on in both modes | force/suppress audio transcription for this call |
 
 Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval timestamps.
 

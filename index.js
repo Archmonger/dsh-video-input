@@ -297,7 +297,8 @@ async function watchVideo(ctx, cfg, args, exec) {
       };
       if (meta.hasAudio) {
         result.audioCodec = meta.audioCodec;
-        if (args.transcribe === true) {
+        const wantAsr = args.transcribe === true || (args.transcribe !== false && cfg.transcribeAudio !== false);
+        if (wantAsr) {
           try {
             const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", file, cfg.maxAudioSeconds ?? 300, exec.signal);
             const models = defaultModelPaths(cfg);
@@ -321,9 +322,9 @@ async function watchVideo(ctx, cfg, args, exec) {
             result.audioNote = `audio present; transcription skipped: ${err?.message ?? err}`;
           }
         }
-        if (!result.audioNote) {
+        if (!result.audioNote && !result.transcript) {
           result.audioNote =
-            "audio track present; the video part is sent as-is (no transcription) — pass transcribe=true to add a local ASR transcript";
+            "audio track present but not transcribed (ASR disabled): basalt samples video frames only and cannot hear the audio track — pass transcribe=true to add a local ASR transcript";
         }
       } else {
         result.audioNote = "no audio track";
@@ -481,7 +482,7 @@ export default function apply(ctx, config = {}) {
   const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
 
   const toolDescription =
-    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction, no transcription. On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.";
+    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (basalt cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.";
 
   if (typeof ctx.inject === "function") {
     ctx.inject(services, (ictx) => {
@@ -511,7 +512,7 @@ export default function apply(ctx, config = {}) {
               max_frames: { type: "number", description: "Max frames to return (1-32 frames mode, 1-128 video mode; default 16)." },
               frame_width: { type: "number", description: "Longest-edge frame width px (256-1920, default 1024)." },
               fps: { type: "number", description: "Video-mode sampling rate in frames per second (0.1-10, default 2)." },
-              transcribe: { type: "boolean", description: "Override audio transcription. Default: on in frames mode, off in video mode." },
+              transcribe: { type: "boolean", description: "Override audio transcription. Default: on in both modes (basalt samples video frames only and cannot hear audio, so the local ASR transcript is the only way spoken content reaches the model)." },
             },
             output: {
               schema: OUTPUT_SCHEMA,
