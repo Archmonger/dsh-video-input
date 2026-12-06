@@ -72,10 +72,38 @@ function defineTool(options) {
 
 // The LLM seam is optional: without it the plugin still extracts frames, but no
 // provider route can carry a whole video file to the model. The host classes are
-// imported when resolvable; otherwise minimal local equivalents are used so a
-// linked install still registers a working adapter (the registry only requires
-// the documented adapter methods, not a particular base class).
-class LocalLlmAdapter {}
+// imported when resolvable; otherwise local equivalents stand in. A linked install
+// often cannot resolve @deepseek-ai/dsh-llm, so the stub base must MIRROR the real
+// LlmAdapter defaults: the host's registerAdapter() -> prepareRoutes() calls
+// adapter.providerInfo()/providerRetryPolicy()/imageRequestPricing()/
+// imageRequestTarget()/listModels()/resolveModel()/prepareCall()/stream(), and an
+// empty stub would make every inherited method "not a function". When the real seam
+// does resolve, the real base class is used and BasaltAdapter overrides what it needs.
+class LocalLlmAdapter {
+  providerInfo(provider) {
+    return { id: provider, name: provider };
+  }
+  providerRetryPolicy(_provider) {}
+  imageRequestPricing(_provider, _model) {}
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image?.width, height: image?.height, maxBytes: image?.bytes };
+  }
+  listModels(_provider) {
+    return Promise.resolve([]);
+  }
+  resolveModel(provider, model, _signal) {
+    return Promise.resolve({ provider, id: model, name: model });
+  }
+  async prepareCall(provider, model, signal) {
+    return {
+      model: await this.resolveModel(provider, model, signal),
+      stream: (options) => this.stream(options),
+    };
+  }
+  stream(_options) {
+    return Promise.resolve()[Symbol.asyncIterator]();
+  }
+}
 
 class LocalLlmError extends Error {
   constructor(message, code) {
