@@ -55,7 +55,8 @@ and add to your profile's `cordis.patch.yml`:
       name: dsh-watch-video
       config:
         language: auto        # SenseVoice hint: auto|zh|en|yue|ja|ko
-        maxFrames: 16         # frames-mode hard cap per call (tool arg can go to 32)
+        maxFrames: 16         # frames-mode cap per call (tool arg can go to 32)
+        fps: 1              # frames-mode sampling rate (1 frame/sec); video mode uses video.fps
         frameWidth: 1024      # longest-edge px for sampled frames
         maxAudioSeconds: 300  # transcription budget per call
         video:                # native video piping (omit or enabled:false to disable)
@@ -65,7 +66,7 @@ and add to your profile's `cordis.patch.yml`:
           baseURL: http://127.0.0.1:8080/v1
           maxTokens: 8192
           fps: 2                      # video sampling rate
-          maxFrames: 16               # video sampling cap
+          # maxFrames: 16             # video sampling cap (default: UNSET — basalt samples duration×fps itself)
           # apiKeyEnv: LOCAL_BASALT_API_KEY
           # maxBytes: 536870912         # largest file sent inline
         # transcribeAudio: false   # global opt-out of ASR
@@ -85,12 +86,12 @@ watch_video_file path=/path/to/clip.mp4 max_frames=8
 | `path` | string | — (required) | video file, absolute or workspace-relative |
 | `at` | string | — | explicit timestamps, `"0,12.5,58"` seconds (frames mode) |
 | `interval_seconds` | number | — | fixed sampling interval (frames mode) |
-| `max_frames` | number | 16 | 1–32 in frames mode, 1–128 in video mode |
+| `max_frames` | number | 16 (frames) / unset (video) | 1–32 in frames mode; in video mode unset by default so basalt samples duration×fps itself, 1–128 when set |
 | `frame_width` | number | 1024 | longest edge, 256–1920 px (frames mode) |
-| `fps` | number | 2 | video-mode sampling rate, 0.1–10 |
+| `fps` | number | 1 (frames) / 2 (video) | frames-mode sampling rate (0.1–60); video-mode sampling rate (0.1–10) |
 | `transcribe` | boolean | on in both modes | force/suppress audio transcription for this call |
 
-Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval timestamps.
+Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval timestamps; in frames mode an `fps` (default 1) sets the spacing, capped by `max_frames`.
 
 ## Development
 

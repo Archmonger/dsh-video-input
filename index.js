@@ -276,7 +276,11 @@ async function watchVideo(ctx, cfg, args, exec) {
     const maxBytes = Number(videoCfg.maxBytes ?? 512 * 1024 * 1024);
     if (stat.size <= maxBytes) {
       const fps = Math.min(Math.max(0.1, Number(args.fps ?? videoCfg.fps ?? 2)), 10);
-      const maxFrames = Math.min(Math.max(1, Number(args.max_frames ?? cfg.maxFrames ?? 16)), 128);
+      // max_frames stays UNSET by default: omit it and basalt samples duration×fps
+      // itself (clamped to its own 4..768 range), which is the fidelity-first default.
+      // A caller can still cap it explicitly (args.max_frames or config.maxFrames).
+      const mf = args.max_frames ?? cfg.maxFrames;
+      const maxFrames = mf === undefined || mf === null ? undefined : Math.min(Math.max(1, Number(mf)), 128);
       const result = {
         path: file,
         durationSeconds: Math.round(meta.duration * 100) / 100,
@@ -291,7 +295,7 @@ async function watchVideo(ctx, cfg, args, exec) {
           mediaType: mediaTypeOf(file),
           bytes: stat.size,
           fps,
-          maxFrames,
+          ...(maxFrames === undefined ? {} : { maxFrames }),
         },
         frames: [],
       };
@@ -344,7 +348,19 @@ async function watchVideo(ctx, cfg, args, exec) {
     const n = Math.min(maxFrames, Math.max(1, Math.floor(meta.duration / iv)));
     times = sampleTimes(meta.duration, { maxFrames: n, intervalSeconds: iv });
   } else {
-    times = sampleTimes(meta.duration, { maxFrames, intervalSeconds: Math.max(0.1, meta.duration / maxFrames) });
+    // fps-based sampling: when fps is set (args or config) it takes precedence over
+    // max_frames and samples one frame per 1/fps seconds, capped at maxFrames. The
+    // frames-mode default is fps=1 (one frame per second); max_frames then only bounds
+    // very long videos. Without fps, fall back to spreading maxFrames across the video.
+    const fpsArg = args.fps ?? cfg.fps;
+    if (fpsArg !== undefined && fpsArg !== null && Number.isFinite(Number(fpsArg)) && Number(fpsArg) > 0) {
+      const fps = Math.min(Math.max(0.1, Number(fpsArg)), 60);
+      const iv = 1 / fps;
+      const n = Math.min(maxFrames, Math.max(1, Math.floor(meta.duration / iv)));
+      times = sampleTimes(meta.duration, { maxFrames: n, intervalSeconds: iv });
+    } else {
+      times = sampleTimes(meta.duration, { maxFrames, intervalSeconds: Math.max(0.1, meta.duration / maxFrames) });
+    }
   }
 
   const vf = scaleFilter(meta.width || frameWidth, meta.height || frameWidth, frameWidth);
@@ -482,7 +498,7 @@ export default function apply(ctx, config = {}) {
   const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
 
   const toolDescription =
-    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (basalt cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.";
+    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (basalt cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 in frames mode (cap 32) and unset in video mode (basalt samples duration×fps itself, cap 128); fps default 1 in frames mode, 2 in video mode; frame_width default 1024.";
 
   if (typeof ctx.inject === "function") {
     ctx.inject(services, (ictx) => {
@@ -509,9 +525,9 @@ export default function apply(ctx, config = {}) {
               path: { type: "string", required: true, description: "Video file path (absolute, or relative to the workspace)." },
               at: { type: "string", description: 'Optional explicit timestamps, comma separated seconds, e.g. "0,12.5,58".' },
               interval_seconds: { type: "number", description: "Optional fixed sampling interval in seconds." },
-              max_frames: { type: "number", description: "Max frames to return (1-32 frames mode, 1-128 video mode; default 16)." },
+              max_frames: { type: "number", description: "Max frames to return (1-32 frames mode; 1-128 video mode). Default: 16 in frames mode; UNSET in video mode so basalt samples duration×fps itself." },
               frame_width: { type: "number", description: "Longest-edge frame width px (256-1920, default 1024)." },
-              fps: { type: "number", description: "Video-mode sampling rate in frames per second (0.1-10, default 2)." },
+              fps: { type: "number", description: "Sampling rate in frames per second. Frames mode: 0.1-60, default 1. Video mode: 0.1-10, default 2." },
               transcribe: { type: "boolean", description: "Override audio transcription. Default: on in both modes (basalt samples video frames only and cannot hear audio, so the local ASR transcript is the only way spoken content reaches the model)." },
             },
             output: {
@@ -536,13 +552,14 @@ export default function apply(ctx, config = {}) {
         defineTool({
           name: "watch_video_file",
           description:
-            "Watch a video file via frame extraction rendered as images the model sees directly. Parameters: path (required), at, interval_seconds, max_frames, frame_width.",
+            "Watch a video file via frame extraction rendered as images the model sees directly. Parameters: path (required), at, interval_seconds, max_frames, frame_width, fps.",
           parameters: {
             path: { type: "string", required: true, description: "Video file path." },
             at: { type: "string", description: "Explicit timestamps, comma separated seconds." },
             interval_seconds: { type: "number", description: "Fixed sampling interval." },
-            max_frames: { type: "number", description: "Max frames (1-32)." },
+            max_frames: { type: "number", description: "Max frames (1-32; default 16)." },
             frame_width: { type: "number", description: "Longest-edge width px." },
+            fps: { type: "number", description: "Sampling rate in frames per second (0.1-60; default 1)." },
           },
           output: { schema: OUTPUT_SCHEMA, render },
           execute: (args, exec) => watchVideo(ctx, cfg, args, exec),
