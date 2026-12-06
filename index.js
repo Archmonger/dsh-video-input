@@ -278,8 +278,8 @@ async function watchVideo(ctx, cfg, args, exec) {
       const fps = Math.min(Math.max(0.1, Number(args.fps ?? videoCfg.fps ?? 2)), 10);
       // max_frames stays UNSET by default: omit it and basalt samples duration×fps
       // itself (clamped to its own 4..768 range), which is the fidelity-first default.
-      // A caller can still cap it explicitly (args.max_frames or config.maxFrames).
-      const mf = args.max_frames ?? cfg.maxFrames;
+      // A caller can still cap it explicitly (args.max_frames or video.maxFrames config).
+      const mf = args.max_frames ?? videoCfg.maxFrames;
       const maxFrames = mf === undefined || mf === null ? undefined : Math.min(Math.max(1, Number(mf)), 128);
       const result = {
         path: file,
