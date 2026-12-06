@@ -16,6 +16,7 @@
 // types are dropped), so image blocks are the only way media reaches the eyes,
 // and that is exactly what vision models are best at.
 
+import fs from "node:fs";
 import path from "node:path";
 import {
   probe,
@@ -28,12 +29,94 @@ import {
   defaultModelPaths,
   assertReadableFile,
 } from "./watch-core.js";
+import { createBasaltAdapter } from "./basalt-adapter.js";
 
-let defineTool = null;
+
+// The host normally injects `@deepseek-ai/dsh-tools`, but a linked install does
+// not always resolve that specifier. The registry-ready shape is simple enough
+// to build locally: an object-rooted JSON Schema for arguments plus a wrapped
+// execute. This keeps the plugin working whether or not the import resolves.
+function parameterSpecToJsonSchema(parameters) {
+  const properties = {};
+  const required = [];
+  for (const [name, spec] of Object.entries(parameters ?? {})) {
+    const { required: isRequired, ...rest } = spec ?? {};
+    properties[name] = { ...rest };
+    if (isRequired) required.push(name);
+  }
+  const schema = { type: "object", properties };
+  if (required.length > 0) schema.required = required;
+  return schema;
+}
+
+function defineTool(options) {
+  const parameters = parameterSpecToJsonSchema(options.parameters);
+  const renderOutput = options.output?.render;
+  const tool = {
+    name: options.name,
+    description: options.description,
+    parameters,
+    output: {
+      schema: options.output?.schema ?? {},
+      render(args, value) {
+        return typeof renderOutput === "function" ? renderOutput(args, value) : [{ type: "text", text: String(value) }];
+      },
+    },
+    execute: options.execute,
+  };
+  if (typeof options.presentCall === "function") tool.presentCall = (args) => options.presentCall(args);
+  if (typeof options.presentResult === "function") tool.presentResult = (args, value) => options.presentResult(args, value);
+  if (typeof options.isConcurrencySafe === "function") tool.isConcurrencySafe = (args) => options.isConcurrencySafe(args);
+  return tool;
+}
+
+// The LLM seam is optional: without it the plugin still extracts frames, but no
+// provider route can carry a whole video file to the model. The host classes are
+// imported when resolvable; otherwise minimal local equivalents are used so a
+// linked install still registers a working adapter (the registry only requires
+// the documented adapter methods, not a particular base class).
+class LocalLlmAdapter {}
+
+class LocalLlmError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = "LlmError";
+    this.code = code;
+  }
+}
+
+let LlmAdapter = LocalLlmAdapter;
+let LlmError = LocalLlmError;
+let attributionHeaders = null;
 try {
-  ({ defineTool } = await import("@deepseek-ai/dsh-tools"));
+  const seam = await import("@deepseek-ai/dsh-llm");
+  if (typeof seam.LlmAdapter === "function") LlmAdapter = seam.LlmAdapter;
+  if (typeof seam.LlmError === "function") LlmError = seam.LlmError;
+  if (typeof seam.attributionHeaders === "function") attributionHeaders = seam.attributionHeaders;
 } catch {
-  // Host without the tools seam: plugin degrades to a no-op.
+  // Host without the llm seam import path: local equivalents above stand in.
+}
+
+const VIDEO_MEDIA_TYPES = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+};
+
+function mediaTypeOf(file) {
+  return VIDEO_MEDIA_TYPES[path.extname(file).toLowerCase()] ?? "video/mp4";
+}
+
+/** Resolve the provider/model route that is answering this session. */
+function activeRoute(exec) {
+  const routed = exec?.agent?.session?.requestHeader?.()?.config;
+  return {
+    provider: routed?.provider ?? exec?.agent?.options?.provider,
+    model: routed?.model ?? exec?.agent?.options?.model,
+  };
 }
 
 function guarded(fn) {
@@ -79,6 +162,18 @@ const OUTPUT_SCHEMA = {
     videoCodec: { type: "string" },
     hasAudio: { type: "boolean" },
     audioCodec: { type: "string" },
+    mode: { type: "string" },
+    video: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        mediaType: { type: "string" },
+        bytes: { type: "number" },
+        fps: { type: "number" },
+        maxFrames: { type: "number" },
+      },
+      required: ["path", "mediaType"],
+    },
     frames: {
       type: "array",
       items: {
@@ -123,6 +218,91 @@ async function watchVideo(ctx, cfg, args, exec) {
 
   const meta = await probe(cfg.ffprobePath ?? "ffprobe", file, exec.signal);
   if (!meta.videoCodec && !meta.hasAudio) throw new Error(`no media streams found in ${file}`);
+
+  // Native-video route: when the model answering this session declares `video`
+  // input and the plugin's own provider is carrying the request, hand the whole
+  // file to the model instead of sampling stills.
+  const videoCfg = cfg.video ?? {};
+  const videoProvider = videoCfg.provider ?? "basalt";
+  const route = activeRoute(exec);
+  let modelInfo;
+  if (LlmAdapter !== null && route.provider && route.model) {
+    const llm = ctx.get("llm");
+    if (llm) {
+      try {
+        modelInfo = await llm.resolveModelInfo(route.provider, route.model, exec.signal);
+      } catch (err) {
+        modelInfo = undefined;
+      }
+    }
+  }
+  const videoCapable =
+    videoCfg.enabled !== false &&
+    LlmAdapter !== null &&
+    route.provider === videoProvider &&
+    Array.isArray(modelInfo?.inputModalities) &&
+    modelInfo.inputModalities.includes("video");
+
+  if (videoCapable) {
+    const stat = fs.statSync(file);
+    const maxBytes = Number(videoCfg.maxBytes ?? 512 * 1024 * 1024);
+    if (stat.size <= maxBytes) {
+      const fps = Math.min(Math.max(0.1, Number(args.fps ?? videoCfg.fps ?? 2)), 10);
+      const maxFrames = Math.min(Math.max(1, Number(args.max_frames ?? cfg.maxFrames ?? 16)), 128);
+      const result = {
+        path: file,
+        durationSeconds: Math.round(meta.duration * 100) / 100,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        videoCodec: meta.videoCodec,
+        hasAudio: meta.hasAudio,
+        mode: "video",
+        video: {
+          path: file,
+          mediaType: mediaTypeOf(file),
+          bytes: stat.size,
+          fps,
+          maxFrames,
+        },
+        frames: [],
+      };
+      if (meta.hasAudio) {
+        result.audioCodec = meta.audioCodec;
+        if (args.transcribe === true) {
+          try {
+            const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", file, cfg.maxAudioSeconds ?? 300, exec.signal);
+            const models = defaultModelPaths(cfg);
+            if (models.model) {
+              const asr = await transcribeWav(wav, {
+                language: cfg.language ?? "auto",
+                model: models.model,
+                vadModel: models.vad,
+                threads: cfg.asrThreads ?? 2,
+              });
+              result.transcript = asr.segments.map((s) => ({
+                start: Math.round(s.start * 100) / 100,
+                end: Math.round(s.end * 100) / 100,
+                text: s.text,
+              }));
+              result.transcriptSeconds = asr.inferenceSeconds;
+            } else {
+              result.audioNote = "audio present; local ASR model not found under ~/.dsh/speech-to-text";
+            }
+          } catch (err) {
+            result.audioNote = `audio present; transcription skipped: ${err?.message ?? err}`;
+          }
+        }
+        if (!result.audioNote) {
+          result.audioNote =
+            "audio track present; the video part is sent as-is (no transcription) — pass transcribe=true to add a local ASR transcript";
+        }
+      } else {
+        result.audioNote = "no audio track";
+      }
+      return result;
+    }
+  }
 
   const maxFrames = Math.min(Math.max(1, Number(args.max_frames ?? cfg.maxFrames ?? 16)), 32);
   const frameWidth = Math.min(Math.max(256, Number(args.frame_width ?? cfg.frameWidth ?? 1024)), 1920);
@@ -175,6 +355,7 @@ async function watchVideo(ctx, cfg, args, exec) {
     fps: meta.fps,
     videoCodec: meta.videoCodec,
     hasAudio: meta.hasAudio,
+    mode: "frames",
     frames,
   };
 
@@ -218,25 +399,43 @@ async function watchVideo(ctx, cfg, args, exec) {
 function render(_args, value) {
   const v = value;
   const parts = [];
-  const head =
-    `WATCHED ${v.path}\n` +
-    `duration=${fmtT(v.durationSeconds)} (${v.durationSeconds}s) ` +
-    `${v.width ?? "?"}x${v.height ?? "?"} ${v.fps ? Math.round(v.fps * 100) / 100 + "fps " : ""}` +
-    `${v.videoCodec ? v.videoCodec + " " : ""}| frames=${v.frames.length}` +
-    (v.hasAudio ? ` | audio=${v.audioCodec ?? "yes"}` : " | audio=none");
-  parts.push({ type: "text", text: head });
-  for (const f of v.frames) {
-    parts.push({ type: "text", text: `[frame ${fmtT(f.timeSeconds)} @ ${f.timeSeconds}s — ${f.width}x${f.height} jpeg]` });
+  if (v.video) {
+    const head =
+      `WATCHED ${v.path}\n` +
+      `duration=${fmtT(v.durationSeconds)} (${v.durationSeconds}s) ` +
+      `${v.width ?? "?"}x${v.height ?? "?"} ${v.fps ? Math.round(v.fps * 100) / 100 + "fps " : ""}` +
+      `${v.videoCodec ? v.videoCodec + " " : ""}| mode=video (whole file, ${Math.round((v.video.bytes ?? 0) / 1024)} KiB, ` +
+      `fps=${v.video.fps ?? "?"}, max_frames=${v.video.maxFrames ?? "?"})` +
+      (v.hasAudio ? ` | audio=${v.audioCodec ?? "yes"}` : " | audio=none");
+    parts.push({ type: "text", text: head });
     parts.push({
-      type: "image",
-      attachment: {
-        attachmentId: f.attachmentId,
-        mediaType: f.mediaType,
-        bytes: f.bytes,
-        width: f.width,
-        height: f.height,
-      },
+      type: "video",
+      path: v.video.path,
+      mediaType: v.video.mediaType,
+      ...v.video.fps === undefined ? {} : { fps: v.video.fps },
+      ...v.video.maxFrames === undefined ? {} : { maxFrames: v.video.maxFrames },
     });
+  } else {
+    const head =
+      `WATCHED ${v.path}\n` +
+      `duration=${fmtT(v.durationSeconds)} (${v.durationSeconds}s) ` +
+      `${v.width ?? "?"}x${v.height ?? "?"} ${v.fps ? Math.round(v.fps * 100) / 100 + "fps " : ""}` +
+      `${v.videoCodec ? v.videoCodec + " " : ""}| frames=${v.frames.length}` +
+      (v.hasAudio ? ` | audio=${v.audioCodec ?? "yes"}` : " | audio=none");
+    parts.push({ type: "text", text: head });
+    for (const f of v.frames) {
+      parts.push({ type: "text", text: `[frame ${fmtT(f.timeSeconds)} @ ${f.timeSeconds}s — ${f.width}x${f.height} jpeg]` });
+      parts.push({
+        type: "image",
+        attachment: {
+          attachmentId: f.attachmentId,
+          mediaType: f.mediaType,
+          bytes: f.bytes,
+          width: f.width,
+          height: f.height,
+        },
+      });
+    }
   }
   if (v.transcript?.length) {
     const lines = v.transcript.map((s) => `[${fmtT(s.start)}-${fmtT(s.end)}] ${s.text}`).join("\n");
@@ -249,25 +448,42 @@ function render(_args, value) {
 
 export default function apply(ctx, config = {}) {
   const cfg = config ?? {};
-  if (!defineTool) {
-    console.warn("[watch-video] @deepseek-ai/dsh-tools not available; tool not registered");
-    return;
-  }
+  const videoCfg = cfg.video ?? {};
+  const wantVideoProvider = videoCfg.enabled !== false && LlmAdapter !== null && LlmError !== null;
+  const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
+
+  const toolDescription =
+    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction, no transcription. On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.";
+
   if (typeof ctx.inject === "function") {
-    ctx.inject(["attachments"], (ictx) => {
+    ctx.inject(services, (ictx) => {
+      if (wantVideoProvider) {
+        guarded(() => {
+          const adapter = createBasaltAdapter({
+            LlmAdapter,
+            LlmError,
+            attributionHeaders,
+            getAttachments: () => ictx.get("attachments"),
+            config: videoCfg,
+          });
+          const providerId = videoCfg.provider ?? "basalt";
+          ictx.llm.registerAdapter([providerId], adapter);
+          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Basalt (local)"}) with video support`);
+        });
+      }
       guarded(() =>
         ictx.tools.register(
           defineTool({
             name: "watch_video_file",
-            description:
-              "Watch a video file: extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly with your own vision, plus container metadata (duration, resolution, codecs). When the file has audio, it is transcribed with the local on-device SenseVoice engine and returned as timestamped transcript text (pass transcribe=false to skip). Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 (cap 32); frame_width default 1024.",
+            description: toolDescription,
             parameters: {
               path: { type: "string", required: true, description: "Video file path (absolute, or relative to the workspace)." },
               at: { type: "string", description: 'Optional explicit timestamps, comma separated seconds, e.g. "0,12.5,58".' },
               interval_seconds: { type: "number", description: "Optional fixed sampling interval in seconds." },
-              max_frames: { type: "number", description: "Max frames to return (1-32, default 16)." },
+              max_frames: { type: "number", description: "Max frames to return (1-32 frames mode, 1-128 video mode; default 16)." },
               frame_width: { type: "number", description: "Longest-edge frame width px (256-1920, default 1024)." },
-              transcribe: { type: "boolean", description: "Override audio transcription (default: on when audio exists and local model is installed)." },
+              fps: { type: "number", description: "Video-mode sampling rate in frames per second (0.1-10, default 2)." },
+              transcribe: { type: "boolean", description: "Override audio transcription. Default: on in frames mode, off in video mode." },
             },
             output: {
               schema: OUTPUT_SCHEMA,

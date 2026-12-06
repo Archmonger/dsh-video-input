@@ -1,36 +1,53 @@
 # dsh-watch-video
 
-A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video_file` tool: instead of an agent awkwardly scraping a video into standalone screenshots with shell tools, one call **watches** it — sampled frames arrive as native image blocks the running vision model sees directly, and the audio track is transcribed **locally** into timestamped text.
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video_file` tool: one call **watches** a video — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text when frames mode is used.
 
-## What the tool returns
+## Two modes, chosen automatically
 
-- **Metadata** — duration, resolution, fps, video/audio codecs.
-- **Frames** — evenly spaced (or explicit timestamps via `at`, or a fixed `interval_seconds`), each downscaled to a configurable width and returned as a real `{type:'image'}` content block with a `[frame m:ss @ Ns]` label. The model *sees* them — this is what "watching" means for a vision model.
-- **Audio** — decoded with ffmpeg and transcribed on-device by [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (sherpa-onnx + Silero VAD). No cloud, no network call, nothing leaves the machine. Segments come back with start/end timestamps so they line up with the frames.
+The tool inspects the *active route* before doing anything:
 
-## Why not send the video file itself?
+- **video mode** — the route is the plugin's own provider (`basalt` by default) and its model advertises `input_modalities` containing `video`. The file is sent as a native video part (`fps` / `max_frames` control sampling). No frame extraction, no transcription; the model ingests the video itself.
+- **frames mode** — every other route. Evenly spaced frames (or `at` / `interval_seconds`) are returned as real `{type:'image'}` blocks, and the audio track is decoded with ffmpeg and transcribed on-device by [SenseVoice](https://github.com/FunAudioLLM/SenseVoice).
 
-Because today's harness wire only transports `text` + `image` content parts to providers (unknown block types are dropped at request assembly), and video-capable *checkpoints* are usually served by image-only *servers*. Frames-as-images is the honest, portable ingestion path: it works with any vision-capable route. When a route gains a native video channel, this plugin's `render()` is the single place to emit it.
+Both modes return container metadata (duration, resolution, fps, codecs) and set `mode` in the result so the caller knows which path ran.
+
+## How native video works (and why it needs a plugin provider)
+
+The harness content pipeline has no video block type: `dsh-llm` transports `text` + `image` only, and the pi-ai adapter silently drops unknown blocks. So "piping a file" cannot ride on the existing routes. This plugin therefore registers **its own `LlmAdapter`** for a dedicated provider id and speaks the OpenAI-compatible chat-completions wire itself, mapping a custom `{type:'video', path}` block to a `video_url` part:
+
+```json
+{"role":"user","content":[
+  {"type":"text","text":"[media attached by the tool result above]"},
+  {"type":"video_url","video_url":{"url":"/abs/path/clip.mp4"},"fps":2,"max_frames":16}
+]}
+```
+
+Local filesystem paths are used directly (no base64 blow-up) — that works with servers that read local paths for loopback requests, e.g. [basalt](https://github.com/Archmonger/basalt). A tool message cannot hold a video part, so the adapter emits the tool result as text and flushes pending media into a follow-up user message.
+
+The provider id must not collide with a route `llm-pi-ai` already owns (e.g. `local-basalt`); the plugin registers `basalt` by default, which then shows up in the model picker.
 
 ## Requirements
 
-- `ffmpeg` + `ffprobe` on `PATH`.
+- `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
+- **For native video:** an OpenAI-compatible server whose `/v1/models` advertises `architecture.input_modalities` including `video`, reachable at `video.baseURL` (default `http://127.0.0.1:8080/v1`).
 - **For audio transcription (optional):**
   - The SenseVoice + Silero VAD ONNX models, which DSH's own dictation feature already downloads to `~/.dsh/speech-to-text/sensevoice/` — if you have used dictation once, audio just works.
-  - A `sherpa-onnx-node` runtime: either `npm install` in this directory (platform binary comes via the `sherpa-onnx-node` dependency), or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
-- Vision-capable model route for the frames (any `input: [text, image]` model). Audio-less videos and missing-model situations degrade gracefully: you still get frames plus a note.
+  - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
 
 ## Install
 
 From the plugin manager inside DSH: install bundle → specify this repo (`github:Archmonger/dsh-watch-video` or a local clone path).
+
+> **Linked installs:** `link:` installs (where the profile's `node_modules/<name>` is a symlink to a working copy) are supported. The plugin does not require `@deepseek-ai/dsh-tools` or `@deepseek-ai/dsh-llm` to resolve: it builds its tool definition and its `LlmAdapter` base locally, and uses the host classes only when they are importable. A working copy is therefore safe to edit in place — the host re-imports it on change.
 
 Or manually:
 
 ```sh
 git clone https://github.com/Archmonger/dsh-watch-video.git
 cd dsh-watch-video && npm install   # optional; see fallbacks above
-# add to your profile's cordis.patch.yml:
 ```
+
+and add to your profile's `cordis.patch.yml`:
 
 ```yaml
 - insert:
@@ -38,17 +55,24 @@ cd dsh-watch-video && npm install   # optional; see fallbacks above
       name: dsh-watch-video
       config:
         language: auto        # SenseVoice hint: auto|zh|en|yue|ja|ko
-        maxFrames: 16         # hard cap per call (tool arg can go to 32)
+        maxFrames: 16         # frames-mode hard cap per call (tool arg can go to 32)
         frameWidth: 1024      # longest-edge px for sampled frames
         maxAudioSeconds: 300  # transcription budget per call
-        # transcribeAudio: false   # global opt-out of ASR (default on)
-        # modelDirectory: ...      # override model.int8.onnx dir
-        # vadModelPath: ...        # override silero_vad.onnx
-        # dataRoot: ...            # default ~/.dsh/speech-to-text/sensevoice
-        # ffmpegPath / ffprobePath # override binaries
+        video:                # native video piping (omit or enabled:false to disable)
+          enabled: true
+          provider: basalt            # provider id registered by the plugin
+          providerName: Basalt (local)
+          baseURL: http://127.0.0.1:8080/v1
+          maxTokens: 8192
+          fps: 2                      # video sampling rate
+          maxFrames: 16               # video sampling cap
+          # apiKeyEnv: LOCAL_BASALT_API_KEY
+          # maxBytes: 536870912         # largest file sent inline
+        # transcribeAudio: false   # global opt-out of ASR
+        # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
 
-Restart the harness, open a **new session** (tool sets snapshot at session start), and:
+Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `basalt` provider in the model picker for native video, or stay on any vision route for frames:
 
 ```
 watch_video_file path=/path/to/clip.mp4 max_frames=8
@@ -59,19 +83,21 @@ watch_video_file path=/path/to/clip.mp4 max_frames=8
 | Param | Type | Default | Meaning |
 |---|---|---|---|
 | `path` | string | — (required) | video file, absolute or workspace-relative |
-| `at` | string | — | explicit timestamps, `"0,12.5,58"` seconds |
-| `interval_seconds` | number | — | fixed sampling interval |
-| `max_frames` | number | 16 | 1–32 |
-| `frame_width` | number | 1024 | longest edge, 256–1920 px |
-| `transcribe` | boolean | config default | force audio transcription on/off for this call |
+| `at` | string | — | explicit timestamps, `"0,12.5,58"` seconds (frames mode) |
+| `interval_seconds` | number | — | fixed sampling interval (frames mode) |
+| `max_frames` | number | 16 | 1–32 in frames mode, 1–128 in video mode |
+| `frame_width` | number | 1024 | longest edge, 256–1920 px (frames mode) |
+| `fps` | number | 2 | video-mode sampling rate, 0.1–10 |
+| `transcribe` | boolean | on in frames mode, off in video mode | force audio transcription for this call |
 
 Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval timestamps.
 
 ## Development
 
 - `watch-core.js` — pure pipeline (probe / sample / grab / audio decode / ASR), no harness imports, unit-testable standalone.
-- `index.js` — plugin entry: `defineTool` registration gated on the host `attachments` service; `render()` maps the JSON result to the text+image content blocks.
-- `vendor/sherpa-onnx-node/` — Apache-2.0 JS wrapper vendored from [sherpa-onnx](https://github.com/csukuangfj/sherpa-onnx) v1.13.8 (see `NOTICE`); it is a *fallback loader*, the native binary is resolved from npm, the vendored sibling symlink (gitignored, host-specific), or the DSH app bundle.
+- `basalt-adapter.js` — a complete `LlmAdapter` (listModels / resolveModel / prepareCall / stream) for the video-capable provider: SSE chat-completions parser, reasoning + tool-call mapping, image data URLs, video `video_url` parts, usage/finish emission. Dependencies are injected so it runs outside Electron.
+- `index.js` — plugin entry: registers the adapter (gated on the `llm` service) plus the tool (gated on `attachments`), and `render()` emits either frames or a `{type:'video'}` block depending on the route.
+- `vendor/sherpa-onnx-node/` — Apache-2.0 JS wrapper vendored from [sherpa-onnx](https://github.com/csukuangfj/sherpa-onnx) v1.13.8 (see `NOTICE`).
 
 ## License
 

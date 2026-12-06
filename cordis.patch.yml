@@ -1,4 +1,5 @@
-# dsh-watch-video profile patch layer — inserts the tool plugin.
+# dsh-watch-video profile patch layer — inserts the tool plugin and, when the
+# video path is enabled, registers an extra LLM provider that can carry video.
 #
 # Config knobs (all optional; JS defaults in index.js fill anything omitted):
 #   maxFrames        hard cap on frames returned per call (default 16)
@@ -9,6 +10,22 @@
 #                    DSH's own dictation feature downloads)
 #   vadModelPath     silero_vad.onnx path (default under dataRoot)
 #   dataRoot         default ~/.dsh/speech-to-text/sensevoice
+#   ffmpegPath       ffmpeg binary (default: ffmpeg on PATH)
+#   ffprobePath      ffprobe binary (default: ffprobe on PATH)
+#
+# video:            native video piping for a local server that advertises
+#                   architecture.input_modalities ["video"] (e.g. basalt).
+#   enabled          register the provider at all (default true)
+#   provider         provider id to register (default basalt); must not collide
+#                    with a provider llm-pi-ai already owns
+#   providerName     display name in the model picker (default "Basalt (local)")
+#   baseURL          OpenAI-compatible base URL (default http://127.0.0.1:8080/v1)
+#   apiKeyEnv        env var holding an API key, if the server wants one
+#   maxTokens        default max output tokens (default 8192)
+#   requestTimeoutSeconds  per-request budget (default 1800)
+#   maxBytes         largest video file the tool will send inline (default 512 MiB)
+#   fps              video sampling rate sent to the server (default 2)
+#   maxFrames        video sampling cap sent to the server (default 16)
 - insert:
     - id: watch-video
       name: dsh-watch-video
@@ -17,3 +34,11 @@
         maxFrames: 16
         frameWidth: 1024
         maxAudioSeconds: 300
+        video:
+          enabled: true
+          provider: basalt
+          providerName: Basalt (local)
+          baseURL: http://127.0.0.1:8080/v1
+          maxTokens: 8192
+          fps: 2
+          maxFrames: 16
