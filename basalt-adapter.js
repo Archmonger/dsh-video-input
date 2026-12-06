@@ -375,6 +375,11 @@ export function createBasaltAdapter(deps) {
             const args = call.function?.arguments;
             if (typeof args === "string" && args.length > 0) {
               state.arguments += args;
+              // Keep the emitted block in sync with the accumulated arguments.
+              // The harness's BlockAssembler.assemble() returns the block-end
+              // block verbatim and discards the streamed deltas, so block-end
+              // must carry the full arguments (mirror the name sync below/above).
+              state.block.arguments = state.arguments;
               chunks.push({ type: "tool-call-delta", index: state.block.index, id: state.id, argumentsDelta: args });
             }
           }
