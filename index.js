@@ -28,8 +28,10 @@ import {
   transcribeWav,
   defaultModelPaths,
   assertReadableFile,
+  isUrl,
+  downloadToTemp,
 } from "./watch-core.js";
-import { createBasaltAdapter } from "./basalt-adapter.js";
+import { createVideoAdapter } from "./video-adapter.js";
 
 
 // The host normally injects `@deepseek-ai/dsh-tools`, but a linked install does
@@ -78,7 +80,7 @@ function defineTool(options) {
 // adapter.providerInfo()/providerRetryPolicy()/imageRequestPricing()/
 // imageRequestTarget()/listModels()/resolveModel()/prepareCall()/stream(), and an
 // empty stub would make every inherited method "not a function". When the real seam
-// does resolve, the real base class is used and BasaltAdapter overrides what it needs.
+// does resolve, the real base class is used and VideoAdapter overrides what it needs.
 class LocalLlmAdapter {
   providerInfo(provider) {
     return { id: provider, name: provider };
@@ -241,8 +243,13 @@ async function watchVideo(ctx, cfg, args, exec) {
 
   const raw = String(args.path ?? "").trim();
   if (!raw) throw new Error("path is required");
-  const file = path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
-  assertReadableFile(file);
+
+  // Input is either a local file path or an http(s) URL. ffmpeg/ffprobe read
+  // http(s) URLs directly (frames mode), but video mode needs a local file the
+  // backend can read, so a URL is streamed to a temp file there instead.
+  const url = isUrl(raw) ? raw : undefined;
+  const file = url ?? (path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw));
+  if (!url) assertReadableFile(file);
 
   const meta = await probe(cfg.ffprobePath ?? "ffprobe", file, exec.signal);
   if (!meta.videoCodec && !meta.hasAudio) throw new Error(`no media streams found in ${file}`);
@@ -251,7 +258,7 @@ async function watchVideo(ctx, cfg, args, exec) {
   // input and the plugin's own provider is carrying the request, hand the whole
   // file to the model instead of sampling stills.
   const videoCfg = cfg.video ?? {};
-  const videoProvider = videoCfg.provider ?? "basalt";
+  const videoProvider = videoCfg.provider ?? "video-compatible";
   const route = activeRoute(exec);
   let modelInfo;
   if (LlmAdapter !== null && route.provider && route.model) {
@@ -272,13 +279,37 @@ async function watchVideo(ctx, cfg, args, exec) {
     modelInfo.inputModalities.includes("video");
 
   if (videoCapable) {
-    const stat = fs.statSync(file);
     const maxBytes = Number(videoCfg.maxBytes ?? 512 * 1024 * 1024);
-    if (stat.size <= maxBytes) {
+    // Video mode needs a local file the backend can read. A local input is
+    // already a path; a URL is streamed to a temp file here. The temp file is
+    // deliberately NOT deleted on success: the backend reads it when the next
+    // model request carries the video block. downloadToTemp sweeps stale files.
+    let localPath;
+    let sizeBytes;
+    let videoMediaType;
+    let videoReady = false;
+    try {
+      if (url) {
+        const temp = await downloadToTemp(url, { signal: exec.signal, maxBytes });
+        localPath = temp.path;
+        sizeBytes = temp.bytes;
+        videoMediaType = temp.mediaType ?? mediaTypeOf(temp.path);
+      } else {
+        localPath = file;
+        sizeBytes = fs.statSync(file).size;
+        videoMediaType = mediaTypeOf(file);
+      }
+      videoReady = sizeBytes <= maxBytes;
+    } catch {
+      // Download failed (network, or over maxBytes): fall through to frames mode.
+      videoReady = false;
+    }
+    if (videoReady) {
       const fps = Math.min(Math.max(0.1, Number(args.fps ?? videoCfg.fps ?? 2)), 10);
-      // max_frames stays UNSET by default: omit it and basalt samples duration×fps
-      // itself (clamped to its own 4..768 range), which is the fidelity-first default.
-      // A caller can still cap it explicitly (args.max_frames or video.maxFrames config).
+      // max_frames stays UNSET by default: omit it and the backend samples
+      // duration×fps itself (clamped to its own range), the fidelity-first
+      // default. A caller can still cap it explicitly (args.max_frames or
+      // video.maxFrames config).
       const mf = args.max_frames ?? videoCfg.maxFrames;
       const maxFrames = mf === undefined || mf === null ? undefined : Math.min(Math.max(1, Number(mf)), 128);
       const result = {
@@ -291,9 +322,9 @@ async function watchVideo(ctx, cfg, args, exec) {
         hasAudio: meta.hasAudio,
         mode: "video",
         video: {
-          path: file,
-          mediaType: mediaTypeOf(file),
-          bytes: stat.size,
+          path: localPath,
+          mediaType: videoMediaType,
+          bytes: sizeBytes,
           fps,
           ...(maxFrames === undefined ? {} : { maxFrames }),
         },
@@ -304,7 +335,7 @@ async function watchVideo(ctx, cfg, args, exec) {
         const wantAsr = args.transcribe === true || (args.transcribe !== false && cfg.transcribeAudio !== false);
         if (wantAsr) {
           try {
-            const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", file, cfg.maxAudioSeconds ?? 300, exec.signal);
+            const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", localPath, cfg.maxAudioSeconds ?? 300, exec.signal);
             const models = defaultModelPaths(cfg);
             if (models.model) {
               const asr = await transcribeWav(wav, {
@@ -328,7 +359,7 @@ async function watchVideo(ctx, cfg, args, exec) {
         }
         if (!result.audioNote && !result.transcript) {
           result.audioNote =
-            "audio track present but not transcribed (ASR disabled): basalt samples video frames only and cannot hear the audio track — pass transcribe=true to add a local ASR transcript";
+            "audio track present but not transcribed (ASR disabled): the backend samples video frames only and cannot hear the audio track — pass transcribe=true to add a local ASR transcript";
         }
       } else {
         result.audioNote = "no audio track";
@@ -498,37 +529,37 @@ export default function apply(ctx, config = {}) {
   const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
 
   const toolDescription =
-    "Watch a video file with your own eyes. When the active model route declares `video` input and the plugin's basalt provider is carrying the request, the whole video file is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (basalt cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 in frames mode (cap 32) and unset in video mode (basalt samples duration×fps itself, cap 128); fps default 1 in frames mode, 2 in video mode; frame_width default 1024.";
+    "Watch a video with your own eyes. Pass a local file path or an http(s) URL. When the active model route declares `video` input and the plugin's Video Compatible Models provider is carrying the request, the whole video is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (the backend samples video frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 in frames mode (cap 32) and unset in video mode (the backend samples duration×fps itself, cap 128); fps default 1 in frames mode, 2 in video mode; frame_width default 1024.";
 
   if (typeof ctx.inject === "function") {
     ctx.inject(services, (ictx) => {
       if (wantVideoProvider) {
         guarded(() => {
-          const adapter = createBasaltAdapter({
+          const adapter = createVideoAdapter({
             LlmAdapter,
             LlmError,
             attributionHeaders,
             getAttachments: () => ictx.get("attachments"),
             config: videoCfg,
           });
-          const providerId = videoCfg.provider ?? "basalt";
+          const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
-          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Basalt (local)"}) with video support`);
+          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) with video support`);
         });
       }
       guarded(() =>
         ictx.tools.register(
           defineTool({
-            name: "watch_video_file",
+            name: "watch_video",
             description: toolDescription,
             parameters: {
-              path: { type: "string", required: true, description: "Video file path (absolute, or relative to the workspace)." },
+              path: { type: "string", required: true, description: "Video source: a local file path (absolute, or relative to the workspace) or an http(s) URL. Any container ffmpeg can read (mp4, webm, mkv, mov, avi, ...)." },
               at: { type: "string", description: 'Optional explicit timestamps, comma separated seconds, e.g. "0,12.5,58".' },
               interval_seconds: { type: "number", description: "Optional fixed sampling interval in seconds." },
-              max_frames: { type: "number", description: "Max frames to return (1-32 frames mode; 1-128 video mode). Default: 16 in frames mode; UNSET in video mode so basalt samples duration×fps itself." },
+              max_frames: { type: "number", description: "Max frames to return (1-32 frames mode; 1-128 video mode). Default: 16 in frames mode; UNSET in video mode so the backend samples duration×fps itself." },
               frame_width: { type: "number", description: "Longest-edge frame width px (256-1920, default 1024)." },
               fps: { type: "number", description: "Sampling rate in frames per second. Frames mode: 0.1-60, default 1. Video mode: 0.1-10, default 2." },
-              transcribe: { type: "boolean", description: "Override audio transcription. Default: on in both modes (basalt samples video frames only and cannot hear audio, so the local ASR transcript is the only way spoken content reaches the model)." },
+              transcribe: { type: "boolean", description: "Override audio transcription. Default: on in both modes (the backend samples video frames only and cannot hear audio, so the local ASR transcript is the only way spoken content reaches the model)." },
             },
             output: {
               schema: OUTPUT_SCHEMA,
@@ -550,11 +581,11 @@ export default function apply(ctx, config = {}) {
     guarded(() =>
       ctx.tools?.register(
         defineTool({
-          name: "watch_video_file",
+          name: "watch_video",
           description:
-            "Watch a video file via frame extraction rendered as images the model sees directly. Parameters: path (required), at, interval_seconds, max_frames, frame_width, fps.",
+            "Watch a video via frame extraction rendered as images the model sees directly. Parameters: path (required; file path or http(s) URL), at, interval_seconds, max_frames, frame_width, fps.",
           parameters: {
-            path: { type: "string", required: true, description: "Video file path." },
+            path: { type: "string", required: true, description: "Video source: local file path or http(s) URL." },
             at: { type: "string", description: "Explicit timestamps, comma separated seconds." },
             interval_seconds: { type: "number", description: "Fixed sampling interval." },
             max_frames: { type: "number", description: "Max frames (1-32; default 16)." },

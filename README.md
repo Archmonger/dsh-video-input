@@ -1,12 +1,12 @@
 # dsh-watch-video
 
-A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video_file` tool: one call **watches** a video — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes like basalt sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video` tool: one call **watches** a video — from a local file or an http(s) URL — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
 
 ## Two modes, chosen automatically
 
 The tool inspects the *active route* before doing anything:
 
-- **video mode** — the route is the plugin's own provider (`basalt` by default) and its model advertises `input_modalities` containing `video`. The file is sent as a native video part (`fps` / `max_frames` control sampling). No frame extraction; the model ingests the video frames itself. Because basalt samples frames only and cannot hear the audio track, the audio is transcribed locally with SenseVoice and delivered as a timestamped text transcript alongside the video (disable per-call with `transcribe: false`, or globally with `transcribeAudio: false`).
+- **video mode** — the route is the plugin's own provider (`video-compatible` by default) and its model advertises `input_modalities` containing `video`. The file is sent as a native video part (`fps` / `max_frames` control sampling). No frame extraction; the model ingests the video frames itself. Because the backend samples frames only and cannot hear the audio track, the audio is transcribed locally with SenseVoice and delivered as a timestamped text transcript alongside the video (disable per-call with `transcribe: false`, or globally with `transcribeAudio: false`).
 - **frames mode** — every other route. Evenly spaced frames (or `at` / `interval_seconds`) are returned as real `{type:'image'}` blocks, and the audio track is decoded with ffmpeg and transcribed on-device by [SenseVoice](https://github.com/FunAudioLLM/SenseVoice).
 
 Both modes return container metadata (duration, resolution, fps, codecs) and set `mode` in the result so the caller knows which path ran.
@@ -22,9 +22,9 @@ The harness content pipeline has no video block type: `dsh-llm` transports `text
 ]}
 ```
 
-Local filesystem paths are used directly (no base64 blow-up) — that works with servers that read local paths for loopback requests, e.g. [basalt](https://github.com/Archmonger/basalt). A tool message cannot hold a video part, so the adapter emits the tool result as text and flushes pending media into a follow-up user message.
+Local filesystem paths are used directly (no base64 blow-up) — that works with servers that read local paths for loopback requests. For http(s) video URLs the tool first streams the file to a temp location (video mode) or hands the URL straight to ffmpeg (frames mode). A tool message cannot hold a video part, so the adapter emits the tool result as text and flushes pending media into a follow-up user message.
 
-The provider id must not collide with a route `llm-pi-ai` already owns (e.g. `local-basalt`); the plugin registers `basalt` by default, which then shows up in the model picker.
+The provider id must not collide with a route `llm-pi-ai` already owns; the plugin registers `video-compatible` ("Video Compatible Models") by default, which then shows up in the model picker.
 
 ## Requirements
 
@@ -61,32 +61,32 @@ and add to your profile's `cordis.patch.yml`:
         maxAudioSeconds: 300  # transcription budget per call
         video:                # native video piping (omit or enabled:false to disable)
           enabled: true
-          provider: basalt            # provider id registered by the plugin
-          providerName: Basalt (local)
+          provider: video-compatible  # provider id registered by the plugin
+          providerName: Video Compatible Models
           baseURL: http://127.0.0.1:8080/v1
           maxTokens: 8192
           fps: 2                      # video sampling rate
-          # maxFrames: 16             # video sampling cap (default: UNSET — basalt samples duration×fps itself)
-          # apiKeyEnv: LOCAL_BASALT_API_KEY
+          # maxFrames: 16             # video sampling cap (default: UNSET — the backend samples duration×fps itself)
+          # apiKeyEnv: VIDEO_PROVIDER_API_KEY
           # maxBytes: 536870912         # largest file sent inline
         # transcribeAudio: false   # global opt-out of ASR
         # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
 
-Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `basalt` provider in the model picker for native video, or stay on any vision route for frames:
+Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `Video Compatible Models` provider in the model picker for native video, or stay on any vision route for frames:
 
 ```
-watch_video_file path=/path/to/clip.mp4 max_frames=8
+watch_video path=/path/to/clip.mp4 max_frames=8
 ```
 
 ## Tool reference
 
 | Param | Type | Default | Meaning |
 |---|---|---|---|
-| `path` | string | — (required) | video file, absolute or workspace-relative |
+| `path` | string | — (required) | video source: file (absolute or workspace-relative) or http(s) URL |
 | `at` | string | — | explicit timestamps, `"0,12.5,58"` seconds (frames mode) |
 | `interval_seconds` | number | — | fixed sampling interval (frames mode) |
-| `max_frames` | number | 16 (frames) / unset (video) | 1–32 in frames mode; in video mode unset by default so basalt samples duration×fps itself, 1–128 when set |
+| `max_frames` | number | 16 (frames) / unset (video) | 1–32 in frames mode; in video mode unset by default so the backend samples duration×fps itself, 1–128 when set |
 | `frame_width` | number | 1024 | longest edge, 256–1920 px (frames mode) |
 | `fps` | number | 1 (frames) / 2 (video) | frames-mode sampling rate (0.1–60); video-mode sampling rate (0.1–10) |
 | `transcribe` | boolean | on in both modes | force/suppress audio transcription for this call |
@@ -96,7 +96,7 @@ Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval tim
 ## Development
 
 - `watch-core.js` — pure pipeline (probe / sample / grab / audio decode / ASR), no harness imports, unit-testable standalone.
-- `basalt-adapter.js` — a complete `LlmAdapter` (listModels / resolveModel / prepareCall / stream) for the video-capable provider: SSE chat-completions parser, reasoning + tool-call mapping, image data URLs, video `video_url` parts, usage/finish emission. Dependencies are injected so it runs outside Electron.
+- `video-adapter.js` — a complete `LlmAdapter` (listModels / resolveModel / prepareCall / stream) for the video-capable provider: SSE chat-completions parser, reasoning + tool-call mapping, image data URLs, video `video_url` parts, usage/finish emission. Dependencies are injected so it runs outside Electron.
 - `index.js` — plugin entry: registers the adapter (gated on the `llm` service) plus the tool (gated on `attachments`), and `render()` emits either frames or a `{type:'video'}` block depending on the route.
 - `vendor/sherpa-onnx-node/` — Apache-2.0 JS wrapper vendored from [sherpa-onnx](https://github.com/csukuangfj/sherpa-onnx) v1.13.8 (see `NOTICE`).
 

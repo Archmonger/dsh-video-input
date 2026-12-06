@@ -1,10 +1,10 @@
 {
   "name": "dsh-watch-video",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
-  "description": "watch_video_file: let DSH agents actually watch video files \u2014 native video parts when the route supports them, otherwise evenly sampled frames as real image blocks, plus optional local SenseVoice transcription.",
+  "description": "watch_video: let DSH agents actually watch video from local files or http(s) URLs \u2014 native video parts when the route supports them, otherwise evenly sampled frames as real image blocks, plus optional local SenseVoice transcription.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -22,7 +22,7 @@
   },
   "files": [
     "index.js",
-    "basalt-adapter.js",
+    "video-adapter.js",
     "watch-core.js",
     "cordis.patch.yml",
     "vendor/sherpa-onnx-node",

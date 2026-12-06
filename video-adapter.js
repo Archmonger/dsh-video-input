@@ -1,20 +1,23 @@
-// basalt-adapter.js — an LlmAdapter for basalt (and any OpenAI-compatible
-// chat/completions server) that can carry *video* content parts.
+// video-adapter.js — an LlmAdapter for any OpenAI-compatible chat/completions
+// server that can carry *video* content parts. Powers the "Video Compatible
+// Models" provider: a generic, backend-agnostic route so a tool result can hand
+// a whole video file to the model that is answering.
 //
 // Why this file exists: the harness model layer (dsh-llm + the pi-ai adapters)
 // transports text and image blocks only; a `video` block would be silently
 // dropped before it reached the wire. Registering our own provider route with
-// an adapter that speaks basalt's chat/completions dialect is the only way a
-// tool result can hand a whole video file to the model that is answering.
+// an adapter that speaks the OpenAI chat/completions dialect — and forwards
+// video parts — is the only way a tool result can deliver a video natively.
 //
 // Design notes:
 // - `deps` is injected (LlmAdapter, LlmError, attributionHeaders) so the module
 //   stays testable outside Electron: the host resolves @deepseek-ai/dsh-llm for
 //   us, while a plain node test can pass a stub base class.
-// - Basalt reads local files for `video_url` when the caller is on localhost,
-//   so we send the absolute path (no base64 blow-up).
-// - Basalt refuses media inside a `tool` message ("a tool result cannot hold a
-//   video"), so media blocks found in a tool message are lifted into a
+// - The backend is whatever `config.baseURL` points at (a local server, a LAN
+//   box, a hosted endpoint). It reads local files for `video_url` when the
+//   caller is on localhost, so we send the absolute path (no base64 blow-up).
+// - Some backends refuse media inside a `tool` message ("a tool result cannot
+//   hold a video"), so media blocks found in a tool message are lifted into a
 //   following user message that carries the same parts.
 
 import fs from "node:fs/promises";
@@ -35,7 +38,7 @@ function number(value) {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-/** Map one basalt /v1/models entry into harness model metadata. */
+/** Map one backend /v1/models entry into harness model metadata. */
 function modelEntry(provider, raw) {
   const id = String(raw?.id ?? "");
   const arch = raw?.architecture ?? {};
@@ -51,7 +54,7 @@ function modelEntry(provider, raw) {
   };
 }
 
-/** Resolve a durable image attachment into a data URL basalt can read. */
+/** Resolve a durable image attachment into a data URL the backend can read. */
 async function imageDataUrl(attachments, ref, signal) {
   if (!attachments || ref === undefined || ref === null) return undefined;
   let hostPath;
@@ -199,13 +202,13 @@ function decodeEvent(payload) {
 }
 
 /** Build the adapter class bound to the injected harness base class. */
-export function createBasaltAdapter(deps) {
+export function createVideoAdapter(deps) {
   const { LlmAdapter, LlmError, attributionHeaders } = deps;
   const config = deps.config ?? {};
-  const providerId = config.providerId ?? "basalt";
-  const providerName = config.providerName ?? "Basalt (local)";
+  const providerId = config.providerId ?? "video-compatible";
+  const providerName = config.providerName ?? "Video Compatible Models";
   const baseURL = trimBase(config.baseURL);
-  const apiKeyEnv = config.apiKeyEnv ?? "LOCAL_BASALT_API_KEY";
+  const apiKeyEnv = config.apiKeyEnv ?? "VIDEO_PROVIDER_API_KEY";
   const maxTokensDefault = number(config.maxTokens) ?? 8192;
 
   function apiKey() {
@@ -222,7 +225,7 @@ export function createBasaltAdapter(deps) {
     };
   }
 
-  class BasaltAdapter extends LlmAdapter {
+  class VideoAdapter extends LlmAdapter {
     #catalog = undefined;
     #catalogAt = 0;
 
@@ -234,7 +237,7 @@ export function createBasaltAdapter(deps) {
       if (this.#catalog !== undefined && Date.now() - this.#catalogAt < CATALOG_TTL_MS) return this.#catalog;
       const response = await fetch(`${baseURL}/models`, { headers: headers(), signal });
       if (!response.ok) {
-        throw new LlmError(`basalt model catalog request failed with HTTP ${response.status}`, "TRANSPORT");
+        throw new LlmError(`video backend model catalog request failed with HTTP ${response.status}`, "TRANSPORT");
       }
       const body = await response.json();
       const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
@@ -291,11 +294,11 @@ export function createBasaltAdapter(deps) {
       if (!response.ok) {
         const text = await response.text().catch(() => "");
         throw new LlmError(
-          `basalt chat request failed with HTTP ${response.status}: ${text.slice(0, 500)}`,
+          `video backend chat request failed with HTTP ${response.status}: ${text.slice(0, 500)}`,
           "TRANSPORT",
         );
       }
-      if (response.body === null) throw new LlmError("basalt returned no response body", "EMPTY_RESPONSE");
+      if (response.body === null) throw new LlmError("video backend returned no response body", "EMPTY_RESPONSE");
 
       const blocks = [];
       const byIndex = new Map();
@@ -316,7 +319,7 @@ export function createBasaltAdapter(deps) {
       const consume = (event) => {
         if (event?.error !== undefined) {
           const message = typeof event.error === "string" ? event.error : event.error?.message ?? JSON.stringify(event.error);
-          throw new LlmError(`basalt stream error: ${message}`, "TRANSPORT");
+          throw new LlmError(`video backend stream error: ${message}`, "TRANSPORT");
         }
         if (event?.usage !== undefined && event.usage !== null) {
           usage = {
@@ -363,7 +366,7 @@ export function createBasaltAdapter(deps) {
             if (typeof call.function?.name === "string" && call.function.name.length > 0) {
               // The name may already have been captured at state creation above.
               // Only append when it is genuinely incremental (not a re-send of the
-              // full name, which basalt/llama.cpp does on the first chunk).
+              // full name, which some backends — e.g. llama.cpp — do on the first chunk).
               const chunkName = call.function.name;
               if (state.name.length === 0) {
                 state.name = chunkName;
@@ -431,7 +434,7 @@ export function createBasaltAdapter(deps) {
           ? { kind: "max-tokens" }
           : { kind: "stop" };
       if (blocks.length === 0 && reason.kind === "stop") {
-        throw new LlmError("basalt returned no content", "EMPTY_RESPONSE");
+        throw new LlmError("video backend returned no content", "EMPTY_RESPONSE");
       }
       const totals = usage ?? { inputTokens: 0, outputTokens: 0 };
       yield {
@@ -442,14 +445,14 @@ export function createBasaltAdapter(deps) {
         type: "finish",
         reason,
         replayState: {
-          response: { kind: "basalt-chat", version: 1, model: options.model },
+          response: { kind: "openai-chat", version: 1, model: options.model },
           blocks: blocks.map((block) => ({ type: block.type })),
         },
       };
     }
   }
 
-  return new BasaltAdapter();
+  return new VideoAdapter();
 }
 
 export { serializeRequest, modelEntry };

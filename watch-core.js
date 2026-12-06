@@ -3,11 +3,106 @@
 
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, statSync, createWriteStream } from "node:fs";
+import { mkdir, rm, readdir, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Transform, Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 const require = createRequire(import.meta.url);
+
+// ---------------------------------------------------------------- url input
+
+const VIDEO_EXT_BY_MIME = {
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/x-matroska": ".mkv",
+  "video/quicktime": ".mov",
+  "video/x-msvideo": ".avi",
+  "application/octet-stream": undefined,
+};
+const VIDEO_EXTENSIONS = new Set(["mp4", "webm", "mkv", "mov", "m4v", "avi"]);
+
+const TEMP_TTL_MS = 24 * 60 * 60 * 1000; // video-mode temp downloads older than this are swept
+
+/**
+ * Best-effort sweep of stale temp video files. Video mode keeps a URL download
+ * around (the backend reads it when the next model request carries the video
+ * block), so files accumulate; each download deletes ones older than the TTL.
+ */
+async function sweepTempFiles(dir) {
+  let names;
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - TEMP_TTL_MS;
+  await Promise.all(
+    names.map(async (name) => {
+      if (!name.startsWith("video-")) return;
+      const full = join(dir, name);
+      try {
+        const s = await stat(full);
+        if (s.mtimeMs < cutoff) await rm(full, { force: true });
+      } catch {
+        // Vanished or unreadable between readdir and stat: nothing to do.
+      }
+    }),
+  );
+}
+
+/** True when the value is an http(s) URL rather than a local file path. */
+export function isUrl(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value.trim());
+}
+
+/** Best-effort file extension for a downloaded video, from Content-Type then the URL path. */
+function extensionFor(url, contentType) {
+  const mime = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (VIDEO_EXT_BY_MIME[mime]) return VIDEO_EXT_BY_MIME[mime];
+  let pathname = "";
+  try { pathname = new URL(url).pathname; } catch { /* keep "" */ }
+  const match = /\.([A-Za-z0-9]{3,5})$/.exec(pathname);
+  if (match && VIDEO_EXTENSIONS.has(match[1].toLowerCase())) return `.${match[1].toLowerCase()}`;
+  return ".mp4";
+}
+
+/**
+ * Stream an http(s) video URL into a unique temp file, enforcing maxBytes.
+ * Returns { path, mediaType, bytes }. The caller owns cleanup of `path`.
+ * Used by video mode for backends that read local files (a URL passed straight
+ * through would not be fetchable by them); frames mode hands the URL to ffmpeg
+ * directly instead, so it never needs this.
+ */
+export async function downloadToTemp(url, { signal, maxBytes = 512 * 1024 * 1024 } = {}) {
+  const response = await fetch(url, { signal });
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`video download failed: HTTP ${response.status} for ${url}`);
+  }
+  const mediaType = response.headers.get("content-type") ?? undefined;
+  const dir = join(tmpdir(), "dsh-watch-video");
+  await mkdir(dir, { recursive: true });
+  await sweepTempFiles(dir);
+  const path = join(dir, `video-${Date.now()}-${Math.random().toString(36).slice(2)}${extensionFor(url, mediaType)}`);
+  let bytes = 0;
+  const counting = new Transform({
+    transform(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > maxBytes) { callback(new Error(`video exceeds the ${maxBytes}-byte limit`)); return; }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body), counting, createWriteStream(path, { flags: "wx", mode: 0o600 }), { signal });
+  } catch (error) {
+    await rm(path, { force: true });
+    throw error;
+  }
+  return { path, mediaType, bytes };
+}
 
 // ---------------------------------------------------------------- spawning
 
