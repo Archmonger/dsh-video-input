@@ -45,6 +45,11 @@ function number(value) {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+/** Read a config value that may be a live reference (volatile field) or a plain value. */
+function live(value) {
+  return value !== null && typeof value === "object" && typeof value.get === "function" ? value.get() : value;
+}
+
 /** Normalize one `video.origins[]` row into the shape the adapter routes with. */
 function normalizeOrigin(raw, fallback = {}) {
   const source = raw ?? {};
@@ -101,10 +106,24 @@ function catalogEntry(origin, base, usedIds) {
   return { ...base, id, name: `${base.name}${originSuffix(origin)}`, origin, upstreamId: base.id };
 }
 
-/** Whether an origin contributes this backend model to the video catalog. */
-function originKeeps(origin, base) {
+/** Stable label for one origin: its provider name, else the endpoint it reads. */
+function originKey(origin) {
+  return origin.provider ?? trimBase(origin.baseURL);
+}
+
+/** The `video.forceModels` key of one backend model: `<origin>:<backend id>`. */
+function forceKey(origin, modelId) {
+  return `${originKey(origin)}:${modelId}`;
+}
+
+/**
+ * Whether an origin contributes this backend model to the video catalog: a
+ * per-row whitelist wins, then a forced model (the person ticked it in the
+ * plugin's settings page), then the row-wide force, then the declared modality.
+ */
+function originKeeps(origin, base, forced) {
   if (origin.models.length > 0) return origin.models.includes(base.id);
-  return origin.force || base.inputModalities.includes("video");
+  return forced.has(forceKey(origin, base.id)) || origin.force || base.inputModalities.includes("video");
 }
 
 /** Map one backend /v1/models entry into harness model metadata. */
@@ -297,6 +316,15 @@ export function createVideoAdapter(deps) {
     #catalog = undefined;
     #catalogAt = 0;
     #byId = new Map();
+    #raw = [];
+    #forcedSignature = "";
+
+    /** The per-model force list, read live so settings-page edits apply at once. */
+    #forced() {
+      const list = live(config.forceModels);
+      const keys = Array.isArray(list) ? list.filter((key) => typeof key === "string" && key.length > 0) : [];
+      return { keys, set: new Set(keys), signature: keys.join("\n") };
+    }
 
     providerInfo(provider) {
       return { id: provider, name: providerName };
@@ -328,6 +356,13 @@ export function createVideoAdapter(deps) {
     }
 
     async #catalogModels(signal) {
+      const forced = this.#forced();
+      // A settings-page edit must show up in the picker at once, not after the
+      // cache window, so a changed force list invalidates the cached catalog.
+      if (forced.signature !== this.#forcedSignature) {
+        this.#catalog = undefined;
+        this.#forcedSignature = forced.signature;
+      }
       if (this.#catalog !== undefined && Date.now() - this.#catalogAt < CATALOG_TTL_MS) return this.#catalog;
       const usedIds = new Set();
       const byId = new Map();
@@ -341,10 +376,11 @@ export function createVideoAdapter(deps) {
           return undefined;
         }
       }));
+      this.#raw = results.filter((result) => result !== undefined);
       for (const result of results) {
         if (result === undefined) continue;
         for (const base of result.models) {
-          if (!originKeeps(result.origin, base)) continue;
+          if (!originKeeps(result.origin, base, forced.set)) continue;
           const entry = catalogEntry(result.origin, base, usedIds);
           entries.push(entry);
           byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
@@ -362,6 +398,38 @@ export function createVideoAdapter(deps) {
       this.#byId = byId;
       this.#catalogAt = Date.now();
       return entries;
+    }
+
+    /**
+     * The settings page's model list: every model each origin advertises,
+     * including the ones the video filter currently hides, so the person can
+     * tick the model that is video-capable without declaring it.
+     */
+    async describeOrigins(signal) {
+      await this.#catalogModels(signal);
+      const forced = this.#forced();
+      return {
+        origins: this.#raw.map(({ origin, models }) => ({
+          provider: origin.provider ?? null,
+          baseURL: origin.baseURL,
+          models: models.map((base) => ({
+            id: base.id,
+            name: base.name,
+            inputModalities: base.inputModalities,
+            video: base.inputModalities.includes("video"),
+            forced: forced.set.has(forceKey(origin, base.id)),
+            key: forceKey(origin, base.id),
+          })),
+        })),
+        forceModels: forced.keys,
+      };
+    }
+
+    /** Whether the selected catalog model is force-ticked for video input. */
+    isForcedVideo(modelId) {
+      const target = this.#byId.get(modelId);
+      if (target === undefined) return false;
+      return this.#forced().set.has(forceKey(target.origin, target.upstreamId));
     }
 
     async listModels(provider) {

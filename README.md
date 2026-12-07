@@ -80,6 +80,8 @@ and add to your profile's `cordis.patch.yml`:
           #     apiKeyEnv: LITELLM_API_KEY
           #     models: [Qwen4-35B-A3B]   # optional whitelist of backend ids
           #     force: false              # optional: keep every model on this row
+          # forceModels: [local-basalt:Qwen4-35B-A3B]
+          #   # per-model escape hatch; tick it in Settings → Watch Video instead
         # transcribeAudio: false   # global opt-out of ASR
         # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
@@ -93,6 +95,12 @@ same model id show up as `Qwen4-35B-A3B [local-basalt]` and
 `baseURL`. A row that is down is skipped; the catalog only fails when every
 row fails.
 
+`video.force` and `video.forceModels` are the escape hatches for a backend that
+accepts video parts without declaring the `video` modality. `forceModels` entries
+are `<origin>:<backend model id>` — the same keys the settings page writes when
+you tick a model. Either escape hatch only affects models served by this
+plugin's own provider; other providers' adapters never carry video parts.
+
 Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `Video Compatible Models` provider in the model picker for native video, or stay on any vision route for frames:
 
 ```
@@ -105,9 +113,18 @@ The plugin ships its own page, so the two knobs people flip at runtime do not
 need a config edit and a restart. Open **Settings → Watch Video**, or the same
 page from the plugin's row in **Plugins**:
 
-- **Video input → Force video mode** — the escape hatch for a backend that is
-  video-capable but does not list `video` in its model card. It is the live
-  form of `video.force`; toggling it applies to the next call.
+- **Video input → Force video mode for every model** — the blunt escape hatch
+  for a deployment where every model behind the configured origins is known to
+  accept video parts but does not list `video` in its model card. It is the live
+  form of `video.force`.
+- **Video input → Models** — one toggle per model the configured origins
+  advertise, including models the video filter currently hides. Ticking one
+  treats that model as video-capable, so it appears in **Video Compatible
+  Models** and native video parts are sent to it. These are the live form of
+  `video.forceModels`; models whose backend already declares `video` are marked
+  *auto* and need no tick. The list is read from the plugin's own
+  `/api/watch-video/models` route, because the Host's model catalog only shows
+  the already-filtered models of other adapters.
 - **Speech recognition → Transcribe audio** — the live form of
   `transcribeAudio`. Each call can still opt out with `transcribe=false`.
 - **Speech recognition → models** — shows the SenseVoice readiness DSH uses

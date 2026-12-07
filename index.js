@@ -61,6 +61,14 @@ try {
             "input modalities. Use it when auto-detection wrongly reports a video-capable model as text/image only.",
         )
         .volatile(),
+      forceModels: Schema.array(Schema.string())
+        .default([])
+        .description(
+          "Per-model escape hatch: `<origin>:<backend model id>` entries ticked in the settings page. A model " +
+            "named here is treated as video-capable and appears in Video Compatible Models even when the backend " +
+            "does not declare the `video` modality.",
+        )
+        .volatile(),
     }),
   });
 } catch (error) {
@@ -277,7 +285,7 @@ const OUTPUT_SCHEMA = {
   required: ["path", "durationSeconds", "frames"],
 };
 
-async function watchVideo(ctx, cfg, args, exec) {
+async function watchVideo(ctx, cfg, args, exec, getAdapter) {
   const attachments = ctx.get("attachments");
   if (!attachments) throw new Error("attachments service unavailable");
 
@@ -311,11 +319,19 @@ async function watchVideo(ctx, cfg, args, exec) {
       }
     }
   }
-  // `force` is the escape hatch for when auto-detection fails: the model IS
-  // video-capable but the backend didn't declare it in input_modalities. When
-  // on, skip the modality check entirely (the enabled + provider checks above
-  // still apply, so this only forces video on the plugin's own provider).
-  const forceVideo = live(videoCfg.force) === true;
+  // `force` / `forceModels` are the escape hatch for when auto-detection fails:
+  // the model IS video-capable but the backend didn't declare it in
+  // input_modalities. The row-wide switch forces every model; the per-model list
+  // (ticked in the settings page) forces just the models named there. The
+  // enabled + provider checks above still apply, so this only forces video on
+  // the plugin's own provider.
+  const forcedModels = live(videoCfg.forceModels);
+  const forceVideo =
+    live(videoCfg.force) === true ||
+    (Array.isArray(forcedModels) &&
+      forcedModels.length > 0 &&
+      modelInfo !== undefined &&
+      getAdapter?.()?.isForcedVideo(modelInfo.id) === true);
   const videoCapable =
     videoCfg.enabled !== false &&
     LlmAdapter !== null &&
@@ -566,6 +582,50 @@ function render(_args, value) {
   return parts;
 }
 
+// The settings page needs the raw per-origin model lists (every model an origin
+// advertises, including ones the video filter hides) so it can offer one
+// force-video toggle per model. The Host's own model catalog is filtered and
+// belongs to other adapters, so the plugin exposes its own route. Only a profile
+// that serves the web page — the connection service and a web server both —
+// registers it; headless, tui and sdk deployments never do, and the settings
+// page falls back to the catalog it can see.
+const MODELS_PATH = "/api/watch-video/models";
+
+function registerModelsRoute(ctx, getAdapter) {
+  if (typeof ctx.inject !== "function") return;
+  try {
+    ctx.inject(["connection", "webServer"], (c) => {
+      guarded(() =>
+        c.connection.fetch.register({
+          path: MODELS_PATH,
+          methods: ["GET"],
+          requestBody: "buffered",
+          fetch: async () => {
+            const adapter = getAdapter();
+            if (!adapter || typeof adapter.describeOrigins !== "function") {
+              return Response.json(
+                { ok: false, error: "the Video Compatible Models provider is not active" },
+                { status: 503, headers: { "cache-control": "no-store" } },
+              );
+            }
+            try {
+              return Response.json(
+                { ok: true, value: await adapter.describeOrigins() },
+                { headers: { "cache-control": "no-store" } },
+              );
+            } catch (error) {
+              return Response.json(
+                { ok: false, error: String(error?.message ?? error) },
+                { status: 502, headers: { "cache-control": "no-store" } },
+              );
+            }
+          },
+        }),
+      );
+    });
+  } catch {}
+}
+
 export const name = "watch-video";
 
 // Named exports only: DSH's loader unwraps a module namespace to `default`
@@ -576,6 +636,7 @@ export function apply(ctx, config = {}) {
   const videoCfg = cfg.video ?? {};
   const wantVideoProvider = videoCfg.enabled !== false && LlmAdapter !== null && LlmError !== null;
   const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
+  let videoAdapter;
 
   const toolDescription =
     "Watch a video with your own eyes. Pass a local file path or an http(s) URL. When the active model route declares `video` input and the plugin's Video Compatible Models provider is carrying the request, the whole video is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (the backend samples video frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 in frames mode (cap 32) and unset in video mode (the backend samples duration×fps itself, cap 128); fps default 1 in frames mode, 2 in video mode; frame_width default 1024.";
@@ -591,11 +652,13 @@ export function apply(ctx, config = {}) {
             getAttachments: () => ictx.get("attachments"),
             config: videoCfg,
           });
+          videoAdapter = adapter;
           const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
           const originCount = Array.isArray(videoCfg.origins) && videoCfg.origins.length > 0 ? videoCfg.origins.length : 1;
           console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) with video support across ${originCount} origin${originCount === 1 ? "" : "s"}`);
         });
+        registerModelsRoute(ctx, () => videoAdapter);
       }
       guarded(() =>
         ictx.tools.register(
@@ -621,7 +684,7 @@ export function apply(ctx, config = {}) {
               kind: "read",
               locations: [{ path: String(args.path ?? "") }],
             }),
-            execute: (args, exec) => watchVideo(ictx, cfg, args, exec),
+            execute: (args, exec) => watchVideo(ictx, cfg, args, exec, () => videoAdapter),
           }),
         ),
       );

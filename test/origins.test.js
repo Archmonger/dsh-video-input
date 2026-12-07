@@ -235,3 +235,43 @@ test("single unlabeled origin keeps bare names and still routes", async (t) => {
   delete process.env.VIDEO_PROVIDER_API_KEY;
   assert.deepEqual(seen, ["Bearer legacy-key"]);
 });
+
+test("a per-model force reveals a hidden model and lists every raw model", async (t) => {
+  const server = await listen((req, res) => {
+    if (req.url === "/v1/models") {
+      return json(res, catalog([
+        // Declares text+image only: hidden until the person ticks it.
+        { id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B", architecture: { input_modalities: ["text", "image"] } },
+        videoModel("Declared-Video"),
+      ]));
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => close(server.server));
+
+  const adapter = adapterFor(
+    [{ provider: "local-basalt", baseURL: server.baseURL }],
+    { forceModels: ["local-basalt:Qwen4-35B-A3B"] },
+  );
+
+  const models = await adapter.listModels("video-compatible");
+  assert.deepEqual(models.map((model) => model.name), [
+    "Qwen4-35B-A3B [local-basalt]",
+    "Declared-Video [local-basalt]",
+  ]);
+  assert.equal(adapter.isForcedVideo("Qwen4-35B-A3B"), true);
+  assert.equal(adapter.isForcedVideo("Declared-Video"), false, "declared video needs no force");
+
+  const described = await adapter.describeOrigins();
+  assert.equal(described.origins.length, 1);
+  assert.equal(described.origins[0].provider, "local-basalt");
+  assert.deepEqual(
+    described.origins[0].models.map((row) => [row.id, row.video, row.forced, row.key]),
+    [
+      ["Qwen4-35B-A3B", false, true, "local-basalt:Qwen4-35B-A3B"],
+      ["Declared-Video", true, false, "local-basalt:Declared-Video"],
+    ],
+    "the settings page sees hidden models too",
+  );
+  assert.deepEqual(described.forceModels, ["local-basalt:Qwen4-35B-A3B"]);
+});
