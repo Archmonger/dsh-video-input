@@ -12,7 +12,7 @@ const catalog = () => ({
   groups: [
     { id: "litellm-responses", name: "LiteLLM", models: [{ id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B" }, { id: "DeepSeek-V4.1-Flash", name: "DeepSeek" }] },
     { id: "local-basalt", name: "Basalt", models: [{ id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B" }] },
-    { id: "video-compatible", name: "Video Compatible Models", models: [{ id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B [local-basalt]" }] },
+    { id: "video-compatible", name: "Video Compatible Models", models: [{ id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B (local-basalt)" }] },
   ],
   failures: [],
 });

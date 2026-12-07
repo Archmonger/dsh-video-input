@@ -16,7 +16,7 @@
 // - One provider route can aggregate several OpenAI-compatible endpoints
 //   (`config.origins`). Each origin contributes the models it advertises, its
 //   model titles are suffixed with the origin provider name so overlapping ids
-//   stay distinguishable (`Qwen4-35B-A3B [local-basalt]`), and a call is routed
+//   stay distinguishable (`Qwen4-35B-A3B (local-basalt)`), and a call is routed
 //   back to the origin the selected model came from. Without `origins`, the
 //   single `config.baseURL` endpoint remains the only origin.
 // - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
@@ -101,9 +101,9 @@ export function resolveOrigins(config = {}) {
   return [normalizeOrigin({ provider: config.origin }, config)];
 }
 
-/** `Qwen4-35B-A3B [local-basalt]`, or the bare name when unlabeled. */
+/** `Qwen4-35B-A3B (local-basalt)`, or the bare name when unlabeled. */
 function originSuffix(origin) {
-  return origin.provider === undefined ? "" : ` [${origin.provider}]`;
+  return origin.provider === undefined ? "" : ` (${origin.provider})`;
 }
 
 /**

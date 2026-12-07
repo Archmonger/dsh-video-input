@@ -109,7 +109,7 @@ test("origins are detected from configured DSH providers, labelled and deduplica
     const catalog = await videoAdapter.listModels("video-compatible");
     assert.deepEqual(
       catalog.map((model) => [model.id, model.name]),
-      [["alpha", "Alpha [prov-a]"], ["alpha#prov-b", "Alpha [prov-b]"]],
+      [["alpha", "Alpha (prov-a)"], ["alpha#prov-b", "Alpha (prov-b)"]],
     );
     // The credential store answered for prov-a; prov-b falls back to the
     // plugin-wide reference, which holds no value, so it stays unauthenticated.
@@ -138,7 +138,7 @@ test("an explicit baseURL wins over auto-detection", async () => {
     assert.equal(described.origins[0].provider, "pinned");
     assert.deepEqual(described.origins[0].models.map((model) => model.name), ["Solo"]);
     const catalog = await adapter().listModels("video-compatible");
-    assert.deepEqual(catalog.map((model) => model.name), ["Solo [pinned]"]);
+    assert.deepEqual(catalog.map((model) => model.name), ["Solo (pinned)"]);
   } finally {
     await backendA.close();
   }

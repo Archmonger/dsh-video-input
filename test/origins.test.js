@@ -2,7 +2,7 @@
 // Run with: node --test test/
 //
 // The adapter is exercised against two throwaway OpenAI-compatible HTTP servers
-// so the aggregation, the `[origin]` title suffix, id disambiguation, and the
+// so the aggregation, the `(origin)` title suffix, id disambiguation, and the
 // routed chat request are all verified without a real backend.
 
 import assert from "node:assert/strict";
@@ -129,13 +129,13 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
   const byName = new Map(models.map((model) => [model.name, model]));
 
   assert.deepEqual([...byName.keys()].sort(), [
-    "Qwen4-35B-A3B [litellm]",
-    "Qwen4-35B-A3B [local-basalt]",
-    "Video-Only-Backend-Model [litellm]",
+    "Qwen4-35B-A3B (litellm)",
+    "Qwen4-35B-A3B (local-basalt)",
+    "Video-Only-Backend-Model (litellm)",
   ]);
-  assert.equal(byName.get("Qwen4-35B-A3B [local-basalt]").id, "Qwen4-35B-A3B");
-  assert.equal(byName.get("Qwen4-35B-A3B [litellm]").id, "Qwen4-35B-A3B#litellm");
-  assert.deepEqual(byName.get("Qwen4-35B-A3B [local-basalt]").badge, { text: "video", tone: "info" });
+  assert.equal(byName.get("Qwen4-35B-A3B (local-basalt)").id, "Qwen4-35B-A3B");
+  assert.equal(byName.get("Qwen4-35B-A3B (litellm)").id, "Qwen4-35B-A3B#litellm");
+  assert.deepEqual(byName.get("Qwen4-35B-A3B (local-basalt)").badge, { text: "video", tone: "info" });
   for (const model of models) assert.equal(model.provider, "video-compatible");
 
   // A backend that omits `architecture.input_modalities` (litellm does this
@@ -148,10 +148,10 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
     { provider: "litellm", baseURL: litellm.baseURL, force: true },
   ]);
   const forcedNames = (await forcedOrigin.listModels("video-compatible")).map((model) => model.name);
-  assert.ok(forcedNames.includes("Plain-Model [litellm]"), "origin force: true serves every model as video");
+  assert.ok(forcedNames.includes("Plain-Model (litellm)"), "origin force: true serves every model as video");
 
   const info = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B#litellm");
-  assert.equal(info.name, "Qwen4-35B-A3B [litellm]");
+  assert.equal(info.name, "Qwen4-35B-A3B (litellm)");
   assert.equal(info.context?.contextWindow, undefined, "litellm did not declare a context window");
   const basaltInfo = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B");
   assert.equal(basaltInfo.context.contextWindow, 262144);
@@ -219,7 +219,7 @@ test("a dead origin does not take down the live one", async (t) => {
     { provider: "live", baseURL: live.baseURL },
   ]);
   const models = await adapter.listModels("video-compatible");
-  assert.deepEqual(models.map((model) => model.name), ["Qwen4-35B-A3B [live]"]);
+  assert.deepEqual(models.map((model) => model.name), ["Qwen4-35B-A3B (live)"]);
 });
 
 test("single unlabeled origin keeps bare names and still routes", async (t) => {
@@ -269,8 +269,8 @@ test("a per-model force reveals a hidden model and lists every raw model", async
 
   const models = await adapter.listModels("video-compatible");
   assert.deepEqual(models.map((model) => model.name), [
-    "Qwen4-35B-A3B [local-basalt]",
-    "Declared-Video [local-basalt]",
+    "Qwen4-35B-A3B (local-basalt)",
+    "Declared-Video (local-basalt)",
   ]);
   assert.equal(adapter.isForcedVideo("Qwen4-35B-A3B"), true);
   assert.equal(adapter.isForcedVideo("Declared-Video"), false, "declared video needs no force");
@@ -306,7 +306,7 @@ test("force only permits ticking; it does not make every model video-capable", a
 
   const permitted = adapterFor([{ provider: "local-basalt", baseURL: server.baseURL }], { force: true });
   const models = await permitted.listModels("video-compatible");
-  assert.deepEqual(models.map((model) => model.name), ["Declared-Video [local-basalt]"]);
+  assert.deepEqual(models.map((model) => model.name), ["Declared-Video (local-basalt)"]);
   const described = await permitted.describeOrigins();
   assert.equal(described.allowed, true);
   assert.deepEqual(
@@ -323,7 +323,7 @@ test("force only permits ticking; it does not make every model video-capable", a
     { forceModels: ["local-basalt:text-only"] },
   );
   const deniedModels = await denied.listModels("video-compatible");
-  assert.deepEqual(deniedModels.map((model) => model.name), ["Declared-Video [local-basalt]"]);
+  assert.deepEqual(deniedModels.map((model) => model.name), ["Declared-Video (local-basalt)"]);
   assert.equal(denied.isForcedVideo("text-only"), false);
   assert.equal((await denied.describeOrigins()).allowed, false);
 });

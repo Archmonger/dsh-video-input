@@ -66,7 +66,7 @@ and add to your profile's `cordis.patch.yml`:
           # No baseURL/origin: origins are auto-detected from the
           # OpenAI-compatible providers configured in DSH, and every model
           # title is suffixed with the provider it came from, e.g.
-          # "Qwen4-35B-A3B [local-basalt]".
+          # "Qwen4-35B-A3B (local-basalt)".
           maxTokens: 8192
           fps: 2                      # video sampling rate
           # maxFrames: 16             # video sampling cap (default: UNSET — the backend samples duration×fps itself)
@@ -74,7 +74,7 @@ and add to your profile's `cordis.patch.yml`:
           # maxBytes: 536870912         # largest file sent inline
           # Pin the endpoints explicitly instead of auto-detecting them:
           # baseURL: http://127.0.0.1:8080/v1
-          # origin: local-basalt        # model titles become "Name [local-basalt]"
+          # origin: local-basalt        # model titles become "Name (local-basalt)"
           # ...or aggregate several endpoints into this one picker group:
           # origins:
           #   - provider: local-basalt
@@ -98,7 +98,7 @@ DSH's credential store (falling back to the environment). The route fetches
 each endpoint's catalog, keeps the models that declare `video` (or the
 per-model `forceModels` ticks), and suffixes every title with the provider it
 came from — so two endpoints serving the same model id show up as
-`Qwen4-35B-A3B [local-basalt]` and `Qwen4-35B-A3B [litellm]`. Selecting one
+`Qwen4-35B-A3B (local-basalt)` and `Qwen4-35B-A3B (litellm)`. Selecting one
 sends the call back to that endpoint. An endpoint that is down is skipped (and
 not re-probed for 30 s); the catalog only fails when every endpoint fails. A
 provider that keeps its models on a native API (no `baseURL`) is not probed.
