@@ -548,7 +548,8 @@ export default function apply(ctx, config = {}) {
           });
           const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
-          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) with video support`);
+          const originCount = Array.isArray(videoCfg.origins) && videoCfg.origins.length > 0 ? videoCfg.origins.length : 1;
+          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) with video support across ${originCount} origin${originCount === 1 ? "" : "s"}`);
         });
       }
       guarded(() =>

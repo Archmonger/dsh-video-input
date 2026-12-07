@@ -1,0 +1,237 @@
+// test/origins.test.js — multi-origin catalog + routing checks.
+// Run with: node --test test/
+//
+// The adapter is exercised against two throwaway OpenAI-compatible HTTP servers
+// so the aggregation, the `[origin]` title suffix, id disambiguation, and the
+// routed chat request are all verified without a real backend.
+
+import assert from "node:assert/strict";
+import http from "node:http";
+import test from "node:test";
+import { createVideoAdapter, resolveOrigins } from "../video-adapter.js";
+
+class StubAdapter {}
+
+class StubError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function listen(handler) {
+  const server = http.createServer(handler);
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({ server, baseURL: `http://127.0.0.1:${port}/v1` });
+    });
+  });
+}
+
+function close(server) {
+  return new Promise((resolve) => server.close(resolve));
+}
+
+function json(res, body, status = 200) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(payload);
+}
+
+function catalog(models) {
+  return { object: "list", data: models };
+}
+
+function videoModel(id, extra = {}) {
+  return {
+    id,
+    name: id,
+    architecture: { input_modalities: ["text", "image", "video"] },
+    ...extra,
+  };
+}
+
+function chatStream(res) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`);
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+function adapterFor(origins, config = {}) {
+  return createVideoAdapter({
+    LlmAdapter: StubAdapter,
+    LlmError: StubError,
+    attributionHeaders: () => ({ "x-attribution": "test" }),
+    getAttachments: () => undefined,
+    config: { providerId: "video-compatible", ...config, origins },
+  });
+}
+
+async function collect(iterable) {
+  const chunks = [];
+  for await (const chunk of iterable) chunks.push(chunk);
+  return chunks;
+}
+
+test("resolveOrigins expands origins, inherits force, and labels a single endpoint", () => {
+  const multi = resolveOrigins({
+    force: true,
+    baseURL: "http://fallback/v1/",
+    origins: [
+      { provider: "local-basalt", baseURL: "http://127.0.0.1:8080/v1/" },
+      { provider: "litellm", baseURL: "http://specter-nebula:4000/v1", force: false, models: ["Qwen4-35B-A3B", 7] },
+    ],
+  });
+  assert.equal(multi.length, 2);
+  assert.equal(multi[0].baseURL, "http://127.0.0.1:8080/v1");
+  assert.equal(multi[0].force, true, "inherits top-level force");
+  assert.deepEqual(multi[0].models, []);
+  assert.equal(multi[1].force, false, "its own force wins");
+  assert.deepEqual(multi[1].models, ["Qwen4-35B-A3B"], "non-string whitelist rows are dropped");
+
+  const single = resolveOrigins({ baseURL: "http://127.0.0.1:8080/v1", origin: "local-basalt" });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].provider, "local-basalt");
+
+  const unlabeled = resolveOrigins({});
+  assert.equal(unlabeled[0].provider, undefined);
+  assert.equal(unlabeled[0].baseURL, "http://127.0.0.1:8080/v1");
+});
+
+test("catalog aggregates origins, suffixes names, dedupes ids, filters by modality", async (t) => {
+  const basalt = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([
+      videoModel("Qwen4-35B-A3B", { meta: { n_ctx: 262144 } }),
+    ]));
+    res.writeHead(404).end();
+  });
+  const litellm = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([
+      videoModel("Qwen4-35B-A3B"),
+      videoModel("Video-Only-Backend-Model"),
+      { id: "DeepSeek-V4.1-Flash", name: "DeepSeek-V4.1-Flash", architecture: { input_modalities: ["text"] } },
+      { id: "Plain-Model" }, // no architecture -> defaults include video
+    ]));
+    res.writeHead(404).end();
+  });
+  t.after(() => Promise.all([close(basalt.server), close(litellm.server)]));
+
+  const adapter = adapterFor([
+    { provider: "local-basalt", baseURL: basalt.baseURL },
+    { provider: "litellm", baseURL: litellm.baseURL },
+  ]);
+
+  const models = await adapter.listModels("video-compatible");
+  const byName = new Map(models.map((model) => [model.name, model]));
+
+  assert.deepEqual([...byName.keys()].sort(), [
+    "Plain-Model [litellm]",
+    "Qwen4-35B-A3B [litellm]",
+    "Qwen4-35B-A3B [local-basalt]",
+    "Video-Only-Backend-Model [litellm]",
+  ]);
+  assert.equal(byName.get("Qwen4-35B-A3B [local-basalt]").id, "Qwen4-35B-A3B");
+  assert.equal(byName.get("Qwen4-35B-A3B [litellm]").id, "Qwen4-35B-A3B#litellm");
+  assert.deepEqual(byName.get("Qwen4-35B-A3B [local-basalt]").badge, { text: "video", tone: "info" });
+  for (const model of models) assert.equal(model.provider, "video-compatible");
+
+  const info = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B#litellm");
+  assert.equal(info.name, "Qwen4-35B-A3B [litellm]");
+  assert.equal(info.context?.contextWindow, undefined, "litellm did not declare a context window");
+  const basaltInfo = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B");
+  assert.equal(basaltInfo.context.contextWindow, 262144);
+});
+
+test("stream routes to the origin the selected model came from", async (t) => {
+  const seen = [];
+  const basalt = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    if (req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        seen.push({ origin: "local-basalt", body: JSON.parse(body) });
+        chatStream(res);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const litellm = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    if (req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        seen.push({ origin: "litellm", body: JSON.parse(body) });
+        chatStream(res);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => Promise.all([close(basalt.server), close(litellm.server)]));
+
+  const adapter = adapterFor([
+    { provider: "local-basalt", baseURL: basalt.baseURL },
+    { provider: "litellm", baseURL: litellm.baseURL, apiKeyEnv: "TEST_LITELLM_KEY" },
+  ]);
+  await adapter.listModels("video-compatible");
+
+  process.env.TEST_LITELLM_KEY = "secret";
+  const chunks = await collect(adapter.stream({
+    model: "Qwen4-35B-A3B#litellm",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }));
+  delete process.env.TEST_LITELLM_KEY;
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].origin, "litellm");
+  assert.equal(seen[0].body.model, "Qwen4-35B-A3B", "backend receives its own model id");
+  assert.equal(chunks[0].type, "block-start");
+  assert.equal(chunks.at(-1).type, "finish");
+});
+
+test("a dead origin does not take down the live one", async (t) => {
+  const live = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    res.writeHead(404).end();
+  });
+  t.after(() => close(live.server));
+
+  const adapter = adapterFor([
+    { provider: "dead", baseURL: "http://127.0.0.1:9/v1" },
+    { provider: "live", baseURL: live.baseURL },
+  ]);
+  const models = await adapter.listModels("video-compatible");
+  assert.deepEqual(models.map((model) => model.name), ["Qwen4-35B-A3B [live]"]);
+});
+
+test("single unlabeled origin keeps bare names and still routes", async (t) => {
+  const seen = [];
+  const server = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    if (req.url === "/v1/chat/completions") {
+      seen.push(req.headers.authorization);
+      req.resume();
+      req.on("end", () => chatStream(res));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => close(server.server));
+
+  process.env.VIDEO_PROVIDER_API_KEY = "legacy-key";
+  const adapter = adapterFor([], { baseURL: server.baseURL });
+
+  const models = await adapter.listModels("video-compatible");
+  assert.deepEqual(models.map((model) => model.name), ["Qwen4-35B-A3B"]);
+  await collect(adapter.stream({
+    model: "Qwen4-35B-A3B",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }));
+  delete process.env.VIDEO_PROVIDER_API_KEY;
+  assert.deepEqual(seen, ["Bearer legacy-key"]);
+});

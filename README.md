@@ -29,7 +29,7 @@ The provider id must not collide with a route `llm-pi-ai` already owns; the plug
 ## Requirements
 
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
-- **For native video:** an OpenAI-compatible server whose `/v1/models` advertises `architecture.input_modalities` including `video`, reachable at `video.baseURL` (default `http://127.0.0.1:8080/v1`).
+- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`, reachable at `video.baseURL` (default `http://127.0.0.1:8080/v1`) or listed under `video.origins`.
 - **For audio transcription (optional):**
   - The SenseVoice + Silero VAD ONNX models, which DSH's own dictation feature already downloads to `~/.dsh/speech-to-text/sensevoice/` — if you have used dictation once, audio just works.
   - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
@@ -64,14 +64,34 @@ and add to your profile's `cordis.patch.yml`:
           provider: video-compatible  # provider id registered by the plugin
           providerName: Video Compatible Models
           baseURL: http://127.0.0.1:8080/v1
+          origin: local-basalt        # model titles become "Name [local-basalt]"
           maxTokens: 8192
           fps: 2                      # video sampling rate
           # maxFrames: 16             # video sampling cap (default: UNSET — the backend samples duration×fps itself)
           # apiKeyEnv: VIDEO_PROVIDER_API_KEY
           # maxBytes: 536870912         # largest file sent inline
+          # Aggregate several endpoints into this one picker group instead of
+          # the single baseURL/origin above:
+          # origins:
+          #   - provider: local-basalt
+          #     baseURL: http://127.0.0.1:8080/v1
+          #   - provider: litellm
+          #     baseURL: http://specter-nebula:4000/v1
+          #     apiKeyEnv: LITELLM_API_KEY
+          #     models: [Qwen4-35B-A3B]   # optional whitelist of backend ids
+          #     force: false              # optional: keep every model on this row
         # transcribeAudio: false   # global opt-out of ASR
         # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
+
+`origin` is only a label: it does not have to match a provider id elsewhere in
+the profile. With `origins`, the route fetches each row's catalog, keeps the
+models that declare `video` (or the row's `models` whitelist / `force`), and
+suffixes every title with its row's `provider` — so two endpoints serving the
+same model id show up as `Qwen4-35B-A3B [local-basalt]` and
+`Qwen4-35B-A3B [litellm]`. Selecting one sends the call back to that row's
+`baseURL`. A row that is down is skipped; the catalog only fails when every
+row fails.
 
 Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `Video Compatible Models` provider in the model picker for native video, or stay on any vision route for frames:
 

@@ -13,9 +13,15 @@
 // - `deps` is injected (LlmAdapter, LlmError, attributionHeaders) so the module
 //   stays testable outside Electron: the host resolves @deepseek-ai/dsh-llm for
 //   us, while a plain node test can pass a stub base class.
-// - The backend is whatever `config.baseURL` points at (a local server, a LAN
-//   box, a hosted endpoint). It reads local files for `video_url` when the
-//   caller is on localhost, so we send the absolute path (no base64 blow-up).
+// - One provider route can aggregate several OpenAI-compatible endpoints
+//   (`config.origins`). Each origin contributes the models it advertises, its
+//   model titles are suffixed with the origin provider name so overlapping ids
+//   stay distinguishable (`Qwen4-35B-A3B [local-basalt]`), and a call is routed
+//   back to the origin the selected model came from. Without `origins`, the
+//   single `config.baseURL` endpoint remains the only origin.
+// - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
+//   files for `video_url` when the caller is on localhost, so we send the
+//   absolute path (no base64 blow-up).
 // - Some backends refuse media inside a `tool` message ("a tool result cannot
 //   hold a video"), so media blocks found in a tool message are lifted into a
 //   following user message that carries the same parts.
@@ -24,6 +30,7 @@ import fs from "node:fs/promises";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
 const CATALOG_TTL_MS = 5000;
+const CATALOG_TIMEOUT_MS = 8000;
 const DEFAULT_INPUT_MODALITIES = ["text", "image", "video"];
 
 const VIDEO_PARTS = new Set(["video_url", "input_video", "video"]);
@@ -36,6 +43,68 @@ function trimBase(url) {
 function number(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/** Normalize one `video.origins[]` row into the shape the adapter routes with. */
+function normalizeOrigin(raw, fallback = {}) {
+  const source = raw ?? {};
+  const provider = typeof source.provider === "string" && source.provider.trim().length > 0
+    ? source.provider.trim()
+    : undefined;
+  const apiKeyEnv = typeof source.apiKeyEnv === "string" && source.apiKeyEnv.length > 0
+    ? source.apiKeyEnv
+    : typeof fallback.apiKeyEnv === "string" && fallback.apiKeyEnv.length > 0
+      ? fallback.apiKeyEnv
+      : undefined;
+  return {
+    provider,
+    baseURL: trimBase(source.baseURL ?? fallback.baseURL),
+    apiKeyEnv,
+    // A row inherits the top-level `force` unless it states its own.
+    force: source.force === true || (source.force === undefined && fallback.force === true),
+    models: Array.isArray(source.models)
+      ? source.models.filter((model) => typeof model === "string" && model.length > 0)
+      : [],
+    headers: source.headers !== null && typeof source.headers === "object" && !Array.isArray(source.headers)
+      ? { ...source.headers }
+      : undefined,
+  };
+}
+
+/**
+ * Expand `video.origins` into routing rows. A config without `origins` keeps the
+ * single `video.baseURL` endpoint; `video.origin` optionally labels it.
+ */
+export function resolveOrigins(config = {}) {
+  const rows = Array.isArray(config.origins) ? config.origins.filter((row) => row !== null && typeof row === "object") : [];
+  if (rows.length > 0) return rows.map((row) => normalizeOrigin(row, config));
+  return [normalizeOrigin({ provider: config.origin }, config)];
+}
+
+/** `Qwen4-35B-A3B [local-basalt]`, or the bare name when unlabeled. */
+function originSuffix(origin) {
+  return origin.provider === undefined ? "" : ` [${origin.provider}]`;
+}
+
+/**
+ * Turn one backend model into a catalog entry for this route. Ids stay unique
+ * across origins (the harness rejects duplicates) while `upstreamId` keeps the
+ * name the backend itself answers to.
+ */
+function catalogEntry(origin, base, usedIds) {
+  let id = base.id;
+  if (usedIds.has(id)) {
+    const tagged = `${base.id}#${origin.provider ?? "origin"}`;
+    id = usedIds.has(tagged) ? `${tagged}#${usedIds.size}` : tagged;
+  }
+  usedIds.add(id);
+  return { ...base, id, name: `${base.name}${originSuffix(origin)}`, origin, upstreamId: base.id };
+}
+
+/** Whether an origin contributes this backend model to the video catalog. */
+function originKeeps(origin, base) {
+  if (origin.models.length > 0) return origin.models.includes(base.id);
+  return origin.force || base.inputModalities.includes("video");
 }
 
 /** Map one backend /v1/models entry into harness model metadata. */
@@ -210,20 +279,16 @@ export function createVideoAdapter(deps) {
   const config = deps.config ?? {};
   const providerId = config.providerId ?? "video-compatible";
   const providerName = config.providerName ?? "Video Compatible Models";
-  const baseURL = trimBase(config.baseURL);
-  const apiKeyEnv = config.apiKeyEnv ?? "VIDEO_PROVIDER_API_KEY";
+  const origins = resolveOrigins(config);
+  const defaultApiKeyEnv = config.apiKeyEnv ?? "VIDEO_PROVIDER_API_KEY";
   const maxTokensDefault = number(config.maxTokens) ?? 8192;
 
-  function apiKey() {
-    const key = process.env[apiKeyEnv];
-    return typeof key === "string" && key.length > 0 ? key : undefined;
-  }
-
-  function headers(extra) {
-    const key = apiKey();
+  function originHeaders(origin, extra) {
+    const key = process.env[origin.apiKeyEnv ?? defaultApiKeyEnv];
     return {
       ...attributionHeaders?.() ?? {},
-      ...key === undefined ? {} : { authorization: `Bearer ${key}` },
+      ...typeof key === "string" && key.length > 0 ? { authorization: `Bearer ${key}` } : {},
+      ...origin.headers ?? {},
       ...extra,
     };
   }
@@ -231,23 +296,70 @@ export function createVideoAdapter(deps) {
   class VideoAdapter extends LlmAdapter {
     #catalog = undefined;
     #catalogAt = 0;
+    #byId = new Map();
 
     providerInfo(provider) {
       return { id: provider, name: providerName };
     }
 
+    async #fetchOriginCatalog(origin, signal) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error("model catalog timed out")), CATALOG_TIMEOUT_MS);
+      const relay = () => controller.abort(signal?.reason);
+      signal?.addEventListener?.("abort", relay, { once: true });
+      try {
+        const response = await fetch(`${origin.baseURL}/models`, {
+          headers: originHeaders(origin),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new LlmError(
+            `video backend ${origin.provider ?? origin.baseURL} model catalog request failed with HTTP ${response.status}`,
+            "TRANSPORT",
+          );
+        }
+        const body = await response.json();
+        const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+        return list.map((raw) => modelEntry(providerId, raw)).filter((entry) => entry.id.length > 0);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", relay);
+      }
+    }
+
     async #catalogModels(signal) {
       if (this.#catalog !== undefined && Date.now() - this.#catalogAt < CATALOG_TTL_MS) return this.#catalog;
-      const response = await fetch(`${baseURL}/models`, { headers: headers(), signal });
-      if (!response.ok) {
-        throw new LlmError(`video backend model catalog request failed with HTTP ${response.status}`, "TRANSPORT");
+      const usedIds = new Set();
+      const byId = new Map();
+      const entries = [];
+      const failures = [];
+      const results = await Promise.all(origins.map(async (origin) => {
+        try {
+          return { origin, models: await this.#fetchOriginCatalog(origin, signal) };
+        } catch (error) {
+          failures.push({ origin, error });
+          return undefined;
+        }
+      }));
+      for (const result of results) {
+        if (result === undefined) continue;
+        for (const base of result.models) {
+          if (!originKeeps(result.origin, base)) continue;
+          const entry = catalogEntry(result.origin, base, usedIds);
+          entries.push(entry);
+          byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
+        }
       }
-      const body = await response.json();
-      const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
-      const entries = list
-        .map((raw) => modelEntry(providerId, raw))
-        .filter((entry) => entry.id.length > 0);
+      if (entries.length === 0 && failures.length === origins.length) {
+        const first = failures[0]?.error;
+        if (first instanceof LlmError) throw first;
+        throw new LlmError(
+          `video backend model catalog request failed: ${first?.message ?? String(first)}`,
+          "TRANSPORT",
+        );
+      }
       this.#catalog = entries;
+      this.#byId = byId;
       this.#catalogAt = Date.now();
       return entries;
     }
@@ -289,18 +401,35 @@ export function createVideoAdapter(deps) {
       return this.#generate(options);
     }
 
+    async #originFor(model, signal) {
+      const known = this.#byId.get(model);
+      if (known !== undefined) return known;
+      try {
+        await this.#catalogModels(signal);
+      } catch {
+        // The catalog can be down while the endpoint itself still answers.
+      }
+      const refreshed = this.#byId.get(model);
+      if (refreshed !== undefined) return refreshed;
+      return { origin: origins[0], upstreamId: model };
+    }
+
     async *#generate(options) {
+      const target = await this.#originFor(options.model, options.signal);
       const body = await serializeRequest(options, deps);
-      const response = await fetch(`${baseURL}/chat/completions`, {
+      // The picker may have handed us a disambiguated catalog id; the backend
+      // only knows the model name it advertised.
+      body.model = target.upstreamId;
+      const response = await fetch(`${target.origin.baseURL}/chat/completions`, {
         method: "POST",
-        headers: headers({ "content-type": "application/json", accept: "text/event-stream" }),
+        headers: originHeaders(target.origin, { "content-type": "application/json", accept: "text/event-stream" }),
         body: JSON.stringify(body),
         signal: options.signal,
       });
       if (!response.ok) {
         const text = await response.text().catch(() => "");
         throw new LlmError(
-          `video backend chat request failed with HTTP ${response.status}: ${text.slice(0, 500)}`,
+          `video backend ${target.origin.provider ?? target.origin.baseURL} chat request failed with HTTP ${response.status}: ${text.slice(0, 500)}`,
           "TRANSPORT",
         );
       }
