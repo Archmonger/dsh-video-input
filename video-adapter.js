@@ -126,6 +126,53 @@ function originKey(origin) {
   return origin.provider ?? trimBase(origin.baseURL);
 }
 
+/**
+ * The models this provider exposes that also belong to an origin provider
+ * group, keyed by that group's provider id: `Map<provider, Set<backend id>>`.
+ * Only entries whose origin carries a `provider` label contribute, and the
+ * label is the provider id DSH auto-detection read from the profile.
+ */
+export function hiddenOriginModels(entries) {
+  const hidden = new Map();
+  for (const entry of entries) {
+    const provider = entry?.origin?.provider;
+    const id = entry?.upstreamId;
+    if (typeof provider !== "string" || provider.length === 0) continue;
+    if (typeof id !== "string" || id.length === 0) continue;
+    const bucket = hidden.get(provider) ?? new Set();
+    bucket.add(id);
+    hidden.set(provider, bucket);
+  }
+  return hidden;
+}
+
+/**
+ * Drop every hidden model from its origin provider's group. A group left with
+ * no models disappears with them, so the picker never shows an empty region.
+ * @returns the filtered groups, or undefined when the catalog is unchanged.
+ */
+export function hideOriginGroups(groups, hidden) {
+  if (!Array.isArray(groups) || hidden.size === 0) return undefined;
+  let changed = false;
+  const kept = [];
+  for (const group of groups) {
+    const drop = hidden.get(group?.id);
+    if (drop === undefined) {
+      kept.push(group);
+      continue;
+    }
+    const models = (group.models ?? []).filter((model) => !drop.has(model?.id));
+    if (models.length === (group.models ?? []).length) {
+      kept.push(group);
+      continue;
+    }
+    changed = true;
+    if (models.length === 0) continue;
+    kept.push({ ...group, models });
+  }
+  return changed ? kept : undefined;
+}
+
 /** The `video.forceModels` key of one backend model: `<origin>:<backend id>`. */
 function forceKey(origin, modelId) {
   return `${originKey(origin)}:${modelId}`;
@@ -479,6 +526,16 @@ export function createVideoAdapter(deps) {
         allowed: forced.allowed,
         forceModels: forced.keys,
       };
+    }
+
+    /**
+     * The models this provider exposes that also exist on an origin provider,
+     * for the "hide on the origin provider" picker setting: a map from the
+     * origin's provider id to the backend ids its group should stop showing.
+     * An empty map means the catalog is unchanged.
+     */
+    async hiddenOriginModelIds(signal) {
+      return hiddenOriginModels(await this.#catalogModels(signal));
     }
 
     /**

@@ -29,6 +29,10 @@ test("the settings schema keeps existing config and exposes live force fields", 
   assert.deepEqual(value.video.forceModels.get(), ["local-basalt:Qwen4-35B-A3B"]);
 
   assert.deepEqual(Config["~standard"].validate({}).value.video.forceModels.get(), []);
+
+  // Hiding a model on its origin provider is on unless the person turns it off.
+  assert.equal(Config["~standard"].validate({}).value.video.hideOnOrigin.get(), true);
+  assert.equal(Config["~standard"].validate({ video: { hideOnOrigin: false } }).value.video.hideOnOrigin.get(), false);
   const bad = Config["~standard"].validate({ video: { forceModels: "nope" } });
   assert.match(bad.issues[0].message, /expected array/);
 });

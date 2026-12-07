@@ -2,7 +2,8 @@
 # video path is enabled, registers an extra LLM provider that can carry video.
 #
 # Config knobs (all optional; JS defaults in index.js fill anything omitted):
-#   The runtime knobs below (transcribeAudio, video.force, video.forceModels) are
+#   The runtime knobs below (transcribeAudio, video.force, video.hideOnOrigin,
+#   video.forceModels) are
 #   also exposed on the plugin's own page in Settings → Watch Video; edits made
 #   there apply live, without a restart or a config edit.
 #   transcribeAudio  local SenseVoice transcript of the audio (default true)
@@ -24,6 +25,10 @@
 #                    ticking models that don't declare `video` in
 #                    input_modalities (default false); it does not force video
 #                    on by itself. Live-editable from the settings page.
+#   hideOnOrigin     hide a model Video Compatible Models lists from the group of
+#                    the provider it came from, so the picker shows it once
+#                    (default true). A provider left with no models disappears
+#                    too. Display-only: hidden models still send.
 #   forceModels      per-model escape hatch, `<origin>:<backend model id>` entries
 #                    (e.g. local-basalt:Qwen4-35B-A3B) ticked on the settings
 #                    page; a named model is treated as video-capable and shows up

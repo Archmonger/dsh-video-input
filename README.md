@@ -142,6 +142,13 @@ page from the plugin's row in **Plugins**:
   `video` are marked *auto* and need no tick. The list is read from the plugin's own
   `/api/watch-video/models` route, because the Host's model catalog only shows
   the already-filtered models of other adapters.
+- **Video input → Hide video-compatible models on their origin provider** —
+  on by default. A model that **Video Compatible Models** lists is removed from
+  the group of the provider it was fetched from, so the picker shows it once. A
+  provider whose every model would be hidden leaves the selector with them.
+  This only changes what the picker displays: sending to a hidden model keeps
+  working, and a session already on one is unaffected. It is the live form of
+  `video.hideOnOrigin`.
 - **Speech recognition → Transcribe audio** — the live form of
   `transcribeAudio`. Each call can still opt out with `transcribe=false`.
 - **Speech recognition → models** — shows the SenseVoice readiness DSH uses

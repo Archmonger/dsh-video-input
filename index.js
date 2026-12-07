@@ -31,7 +31,7 @@ import {
   isUrl,
   downloadToTemp,
 } from "./watch-core.js";
-import { createVideoAdapter } from "./video-adapter.js";
+import { createVideoAdapter, hideOriginGroups } from "./video-adapter.js";
 
 // Settings schema for the plugin's own page in the DSH settings menu.
 //
@@ -68,6 +68,15 @@ try {
           "Per-model escape hatch: `<origin>:<backend model id>` entries ticked in the settings page. A model " +
             "named here is treated as video-capable and appears in Video Compatible Models even when the backend " +
             "does not declare the `video` modality — provided `force` allows forcing.",
+        )
+        .volatile(),
+      hideOnOrigin: Schema.boolean()
+        .default(true)
+        .description(
+          "Keep the model picker tidy: a model that Video Compatible Models lists is also removed from the group " +
+            "of the provider it was fetched from, so it appears once. A provider whose every model would be hidden " +
+            "disappears from the picker with them. This only changes what the picker shows — sending a message to " +
+            "a hidden model keeps working.",
         )
         .volatile(),
     }),
@@ -587,6 +596,45 @@ function render(_args, value) {
 // page falls back to the catalog it can see.
 const MODELS_PATH = "/api/watch-video/models";
 
+/**
+ * Hide the models Video Compatible Models lists from the groups of the
+ * providers they were fetched from, so the picker shows each model once.
+ *
+ * The picker reads `modelController.catalog()`, a Remote method that builds
+ * the catalog from `llm.listModels` on every call. Wrapping that one method
+ * keeps this display-only: `listModels` and `isModelInCatalog` stay untouched,
+ * so a session already on a hidden model still sends, and a model the person
+ * hides can still be selected by id. The wrapper re-reads the live
+ * `hideOnOrigin` field, so the settings toggle applies on the next refresh
+ * without a restart, and it restores the original method when the plugin is
+ * disposed.
+ */
+export function installCatalogHiding(ctx, getAdapter, config, providerId) {
+  const controller = ctx.get("modelController");
+  if (controller === undefined || typeof controller.catalog !== "function") return;
+  const original = controller.catalog;
+  controller.catalog = async function catalogWithoutHiddenOriginModels(...args) {
+    const catalog = await original.apply(this, args);
+    if (live(config.hideOnOrigin) === false) return catalog;
+    const adapter = getAdapter();
+    if (!adapter || typeof adapter.hiddenOriginModelIds !== "function") return catalog;
+    let hidden;
+    try {
+      hidden = await adapter.hiddenOriginModelIds();
+    } catch {
+      return catalog;
+    }
+    hidden.delete(providerId);
+    if (hidden.size === 0) return catalog;
+    const groups = hideOriginGroups(catalog?.groups, hidden);
+    if (groups === undefined) return catalog;
+    return { ...catalog, groups, routableProviders: groups.map((group) => group.id) };
+  };
+  ctx.on?.("dispose", () => {
+    controller.catalog = original;
+  });
+}
+
 function registerModelsRoute(ctx, getAdapter) {
   if (typeof ctx.inject !== "function") return;
   try {
@@ -739,6 +787,14 @@ export function apply(ctx, config = {}) {
           videoAdapter = adapter;
           const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
+          // The catalog Remote may mount after this plugin: wait for the
+          // service instead of reading it once, and let the injected scope own
+          // the wrapper so it is restored when the plugin unloads.
+          if (typeof ictx.inject === "function") {
+            guarded(() => ictx.inject(["modelController"], (mctx) => installCatalogHiding(mctx, () => videoAdapter, videoCfg, providerId)));
+          } else {
+            guarded(() => installCatalogHiding(ictx, () => videoAdapter, videoCfg, providerId));
+          }
           const originCount = Array.isArray(adapterConfig.origins) && adapterConfig.origins.length > 0 ? adapterConfig.origins.length : 1;
           console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) across ${originCount} origin${originCount === 1 ? "" : "s"} (${originSource})`);
         });

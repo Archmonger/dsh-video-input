@@ -246,6 +246,7 @@ window.__ModuleLoader__.load({
       const ready = snap.status === "ready";
       const value = snap.value ?? {};
       const forceVideo = value.video?.force === true;
+      const hideOnOrigin = value.video?.hideOnOrigin !== false;
       const forceModels = Array.isArray(value.video?.forceModels) ? value.video.forceModels : [];
       const allowed = forceVideo || models.allowed === true;
       const transcribe = value.transcribeAudio !== false;
@@ -262,6 +263,12 @@ window.__ModuleLoader__.load({
 
       const toggleForce = (next) => {
         void write(() => form.mutate([{ op: "set", path: ["video", "force"], value: next }]), "Could not save the force-video setting.");
+      };
+      const toggleHideOnOrigin = (next) => {
+        void write(
+          () => form.mutate([{ op: "set", path: ["video", "hideOnOrigin"], value: next }]),
+          "Could not save the model-listing setting.",
+        );
       };
       const toggleModel = (key, next) => {
         const nextList = next
@@ -307,6 +314,16 @@ window.__ModuleLoader__.load({
                 "parts once this is on."),
             ),
             h("div", { className: "dwv-toggle" }, switchControl(forceVideo, toggleForce, "Allow forcing video mode", !ready || busy)),
+          ),
+          h("div", { className: "dwv-row" },
+            h("div", { className: "dwv-text" },
+              h("span", { className: "dwv-label", id: "dwv-hide-label" }, "Hide video-compatible models on their origin provider"),
+              h("span", { className: "dwv-desc" },
+                "Show a model only inside Video Compatible Models, not again in the group of the provider it was " +
+                "fetched from. A provider whose every model would be hidden leaves the model selector entirely. " +
+                "This only changes the picker — a session already using a hidden model still sends."),
+            ),
+            h("div", { className: "dwv-toggle" }, switchControl(hideOnOrigin, toggleHideOnOrigin, "Hide video-compatible models on their origin provider", !ready || busy)),
           ),
           h("div", { className: "dwv-models", role: "group", "aria-labelledby": "dwv-models-title" },
             h("span", { className: "dwv-label", id: "dwv-models-title" }, "Models"),
