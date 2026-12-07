@@ -1,4 +1,4 @@
-// dsh-watch-video — core pipeline: probe, frame sampling, audio decode, local ASR.
+// dsh-video-input — core pipeline: probe, frame sampling, audio decode, local ASR.
 // Pure module: no dsh imports, so it can be unit-tested standalone.
 
 import { createRequire } from "node:module";
@@ -83,7 +83,7 @@ export async function downloadToTemp(url, { signal, maxBytes = 512 * 1024 * 1024
     throw new Error(`video download failed: HTTP ${response.status} for ${url}`);
   }
   const mediaType = response.headers.get("content-type") ?? undefined;
-  const dir = join(tmpdir(), "dsh-watch-video");
+  const dir = join(tmpdir(), "dsh-video-input");
   await mkdir(dir, { recursive: true });
   await sweepTempFiles(dir);
   const path = join(dir, `video-${Date.now()}-${Math.random().toString(36).slice(2)}${extensionFor(url, mediaType)}`);

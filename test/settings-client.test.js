@@ -35,7 +35,7 @@ function loadClient({ require: requireImpl }) {
     window: {
       __ModuleLoader__: {
         load: ({ id, factory }) => {
-          assert.equal(id, "dsh-watch-video");
+          assert.equal(id, "dsh-video-input");
           exports = factory(requireImpl);
         },
       },
@@ -100,11 +100,11 @@ test("registers one settings section named after the host entry id", () => {
   assert.equal(calls.registrations.length, 1);
   const [{ options, component }] = calls.registrations;
   assert.equal(options.name, "settings.section");
-  assert.equal(options.id, "watch-video");
+  assert.equal(options.id, "video-input");
   assert.equal(options.order, 60);
-  assert.equal(options.label(), "Watch Video");
+  assert.equal(options.label(), "Video Input");
   assert.equal(typeof component, "function");
-  assert.equal(JSON.stringify(calls.forms.find((entry) => entry[0] === "get")), JSON.stringify(["get", "watch-video"]));
+  assert.equal(JSON.stringify(calls.forms.find((entry) => entry[0] === "get")), JSON.stringify(["get", "video-input"]));
 });
 
 test("asks for the speech Remote but still loads without it", () => {

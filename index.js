@@ -1,4 +1,4 @@
-// dsh-watch-video — let harness agents "watch" video files with the model's own eyes.
+// dsh-video-input — let harness agents "watch" video files with the model's own eyes.
 //
 // Design:
 // - ffprobe reads metadata; ffmpeg samples evenly spaced frames as JPEG.
@@ -82,7 +82,7 @@ try {
     }),
   });
 } catch (error) {
-  console.warn(`[watch-video] settings schema unavailable: ${error?.message ?? error}`);
+  console.warn(`[video-input] settings schema unavailable: ${error?.message ?? error}`);
 }
 export { Config };
 
@@ -211,7 +211,7 @@ function guarded(fn) {
   try {
     fn();
   } catch (err) {
-    console.error("[watch-video] registration failed:", err?.message ?? err);
+    console.error("[video-input] registration failed:", err?.message ?? err);
   }
 }
 
@@ -469,7 +469,7 @@ async function watchVideo(ctx, cfg, args, exec, getAdapter) {
       const ref = await attachments.saveImage({
         data: jpeg,
         mediaType: "image/jpeg",
-        name: `watch-video-${Math.round(t * 100) / 100}.jpg`,
+        name: `video-input-${Math.round(t * 100) / 100}.jpg`,
       });
       const dims = jpegDims(jpeg) ?? { width: meta.width, height: meta.height };
       frames.push({
@@ -594,7 +594,7 @@ function render(_args, value) {
 // that serves the web page — the connection service and a web server both —
 // registers it; headless, tui and sdk deployments never do, and the settings
 // page falls back to the catalog it can see.
-const MODELS_PATH = "/api/watch-video/models";
+const MODELS_PATH = "/api/video-input/models";
 
 /**
  * Hide the models Video Compatible Models lists from the groups of the
@@ -670,7 +670,7 @@ function registerModelsRoute(ctx, getAdapter) {
   } catch {}
 }
 
-export const name = "watch-video";
+export const name = "video-input";
 
 /**
  * Collect the OpenAI-compatible endpoints the user already configured inside
@@ -691,7 +691,7 @@ function detectOrigins(ctx) {
   try {
     namespaces = settings.describe({ redactSecrets: true });
   } catch (error) {
-    console.warn(`[watch-video] could not read provider settings: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[video-input] could not read provider settings: ${error instanceof Error ? error.message : String(error)}`);
     return [];
   }
   if (!Array.isArray(namespaces)) return [];
@@ -796,7 +796,7 @@ export function apply(ctx, config = {}) {
             guarded(() => installCatalogHiding(ictx, () => videoAdapter, videoCfg, providerId));
           }
           const originCount = Array.isArray(adapterConfig.origins) && adapterConfig.origins.length > 0 ? adapterConfig.origins.length : 1;
-          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) across ${originCount} origin${originCount === 1 ? "" : "s"} (${originSource})`);
+          console.log(`[video-input] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) across ${originCount} origin${originCount === 1 ? "" : "s"} (${originSource})`);
         });
         registerModelsRoute(ctx, () => videoAdapter);
       }

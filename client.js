@@ -1,4 +1,4 @@
-// dsh-watch-video, browser half: the plugin's own page in the Settings menu.
+// dsh-video-input, browser half: the plugin's own page in the Settings menu.
 //
 // Two things live here:
 // - "Video input": the permission switch that lets individual models be
@@ -14,15 +14,15 @@
 // Plain JS in DSH's module wrapper, so the package needs no build step: React
 // and the UI primitives come from the shell's module table.
 window.__ModuleLoader__.load({
-  id: "dsh-watch-video",
+  id: "dsh-video-input",
   factory: (require) => {
     var module = { exports: {} };
     const React = require("react");
     const h = React.createElement;
 
-    const ENTRY_ID = "watch-video";
-    const SECTION_ID = "watch-video";
-    const STYLE_ID = "dsh-watch-video-settings";
+    const ENTRY_ID = "video-input";
+    const SECTION_ID = "video-input";
+    const STYLE_ID = "dsh-video-input-settings";
 
     // Optional: the host ships the primitives package; if a deployment does
     // not, the page still renders with plain controls.
@@ -103,7 +103,7 @@ window.__ModuleLoader__.load({
         let cancelled = false;
         const controller = typeof AbortController === "function" ? new AbortController() : undefined;
         setState((previous) => ({ ...previous, status: "loading" }));
-        fetch("api/watch-video/models", {
+        fetch("api/video-input/models", {
           method: "GET",
           headers: { accept: "application/json" },
           credentials: "same-origin",
@@ -228,7 +228,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The plugin's settings page. */
-    function WatchVideoSettings({ form }) {
+    function VideoInputSettings({ form }) {
       const snap = useForm(form);
       const readiness = useSpeech(speechSlot);
       const models = useOriginModels(snap.revision);
@@ -485,15 +485,15 @@ window.__ModuleLoader__.load({
           prepare: (providerId, options) => scope.remote.speech.prepare(providerId, options),
           cancel: (providerId) => scope.remote.speech.cancelPreparation(providerId),
         };
-        ctx.effect(() => () => store.dispose(), "watch-video: speech readiness");
+        ctx.effect(() => () => store.dispose(), "video-input: speech readiness");
       });
       // The form is owned by the settings provider and shared by every
       // consumer, so this page must not dispose it.
       const form = ctx.configForms.get(ENTRY_ID);
-      const SettingsPage = (props) => h(WatchVideoSettings, { ...props, form });
+      const SettingsPage = (props) => h(VideoInputSettings, { ...props, form });
       ctx.slots.inject("settings.section", () => ctx.slots.register({
         name: "settings.section", id: SECTION_ID, order: 60,
-        label: () => "Watch Video",
+        label: () => "Video Input",
       }, SettingsPage));
     }
 

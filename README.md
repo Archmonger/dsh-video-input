@@ -1,4 +1,4 @@
-# dsh-watch-video
+# dsh-video-input
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video` tool: one call **watches** a video — from a local file or an http(s) URL — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
 
@@ -29,30 +29,30 @@ The provider id must not collide with a route `llm-pi-ai` already owns; the plug
 ## Requirements
 
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
-- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`). A server that omits the field entirely (litellm and plain llama.cpp builds do) is treated as text + image, not guessed as video-capable — tick the model in **Settings → Watch Video** (with *Allow forcing video mode* on) or set `force: true` on its origin row.
+- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`). A server that omits the field entirely (litellm and plain llama.cpp builds do) is treated as text + image, not guessed as video-capable — tick the model in **Settings → Video Input** (with *Allow forcing video mode* on) or set `force: true` on its origin row.
 - **For audio transcription (optional):**
   - The SenseVoice + Silero VAD ONNX models, which DSH's own dictation feature already downloads to `~/.dsh/speech-to-text/sensevoice/` — if you have used dictation once, audio just works.
   - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
 
 ## Install
 
-From the plugin manager inside DSH: install bundle → specify this repo (`github:Archmonger/dsh-watch-video` or a local clone path).
+From the plugin manager inside DSH: install bundle → specify this repo (`github:Archmonger/dsh-video-input` or a local clone path).
 
 > **Linked installs:** `link:` installs (where the profile's `node_modules/<name>` is a symlink to a working copy) are supported. The plugin does not require `@deepseek-ai/dsh-tools` or `@deepseek-ai/dsh-llm` to resolve: it builds its tool definition and its `LlmAdapter` base locally, and uses the host classes only when they are importable. A working copy is therefore safe to edit in place — the host re-imports it on change.
 
 Or manually:
 
 ```sh
-git clone https://github.com/Archmonger/dsh-watch-video.git
-cd dsh-watch-video && npm install   # optional; see fallbacks above
+git clone https://github.com/Archmonger/dsh-video-input.git
+cd dsh-video-input && npm install   # optional; see fallbacks above
 ```
 
 and add to your profile's `cordis.patch.yml`:
 
 ```yaml
 - insert:
-    - id: watch-video
-      name: dsh-watch-video
+    - id: video-input
+      name: dsh-video-input
       config:
         language: auto        # SenseVoice hint: auto|zh|en|yue|ja|ko
         maxFrames: 16         # frames-mode cap per call (tool arg can go to 32)
@@ -85,7 +85,7 @@ and add to your profile's `cordis.patch.yml`:
           #     models: [Qwen4-35B-A3B]   # optional whitelist of backend ids
           #     force: false              # optional: keep every model on this row
           # forceModels: [local-basalt:Qwen4-35B-A3B]
-          #   # per-model escape hatch; tick it in Settings → Watch Video instead
+          #   # per-model escape hatch; tick it in Settings → Video Input instead
         # transcribeAudio: false   # global opt-out of ASR
         # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
@@ -126,7 +126,7 @@ watch_video path=/path/to/clip.mp4 max_frames=8
 ## Settings page
 
 The plugin ships its own page, so the two knobs people flip at runtime do not
-need a config edit and a restart. Open **Settings → Watch Video**, or the same
+need a config edit and a restart. Open **Settings → Video Input**, or the same
 page from the plugin's row in **Plugins**:
 
 - **Video input → Allow forcing video mode** — the permission switch for the
@@ -140,7 +140,7 @@ page from the plugin's row in **Plugins**:
   **Video Compatible Models** and native video parts are sent to it. These are
   the live form of `video.forceModels`; models whose backend already declares
   `video` are marked *auto* and need no tick. The list is read from the plugin's own
-  `/api/watch-video/models` route, because the Host's model catalog only shows
+  `/api/video-input/models` route, because the Host's model catalog only shows
   the already-filtered models of other adapters.
 - **Video input → Hide video-compatible models on their origin provider** —
   on by default. A model that **Video Compatible Models** lists is removed from
