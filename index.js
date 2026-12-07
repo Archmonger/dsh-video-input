@@ -628,6 +628,77 @@ function registerModelsRoute(ctx, getAdapter) {
 
 export const name = "watch-video";
 
+/**
+ * Collect the OpenAI-compatible endpoints the user already configured inside
+ * DSH, so the plugin needs no `baseURL`/`origins` in its own patch. Each
+ * configurable provider row stores a profile; the settings service exposes the
+ * volatile part of it (baseURL, apiKeyEnv, headers) through `describe()`, the
+ * same way the Host reads provider credentials for its own model catalog.
+ * @param ctx - the plugin context, read without injection so a composition
+ * without settings simply falls back to the built-in endpoint.
+ * @returns detected origins, deduplicated by endpoint, in provider order.
+ */
+function detectOrigins(ctx) {
+  const settings = ctx.get("settings");
+  const llm = ctx.get("llm");
+  if (settings === undefined || typeof settings.describe !== "function") return [];
+  if (llm === undefined || typeof llm.listConfigurableProviders !== "function") return [];
+  let namespaces;
+  try {
+    namespaces = settings.describe({ redactSecrets: true });
+  } catch (error) {
+    console.warn(`[watch-video] could not read provider settings: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+  if (!Array.isArray(namespaces)) return [];
+  const origins = [];
+  const seen = new Set();
+  for (const provider of llm.listConfigurableProviders()) {
+    if (provider.error !== undefined) continue;
+    let profile = namespaces.find((entry) => entry.ns === provider.settingsNs)?.value;
+    for (const key of provider.settingsPath ?? []) {
+      profile = profile !== null && typeof profile === "object" ? Reflect.get(profile, key) : undefined;
+    }
+    if (profile === null || typeof profile !== "object") continue;
+    const declared = Reflect.get(profile, "baseURL");
+    // Only a profile that names its own endpoint is a candidate: a provider
+    // that keeps its models on a native API (no baseURL) is not an
+    // OpenAI-compatible server this route could stream video to, and probing
+    // its default endpoint would send credentials somewhere the user never
+    // pointed the plugin.
+    if (typeof declared !== "string" || declared.trim().length === 0) continue;
+    const baseURL = declared.trim();
+    const endpoint = baseURL.replace(/\/+$/, "");
+    if (seen.has(endpoint)) continue;
+    seen.add(endpoint);
+    const apiKeyEnv = Reflect.get(profile, "apiKeyEnv");
+    const headers = Reflect.get(profile, "headers");
+    origins.push({
+      provider: provider.provider,
+      baseURL,
+      apiKeyEnv: typeof apiKeyEnv === "string" && apiKeyEnv.length > 0 ? apiKeyEnv : undefined,
+      headers: headers !== null && typeof headers === "object" && !Array.isArray(headers) ? { ...headers } : undefined,
+    });
+  }
+  return origins;
+}
+
+/**
+ * Resolve one origin's credential reference the way the Host does: the mounted
+ * credential store is authoritative, the launch environment is the fallback.
+ * @param ctx - the plugin context.
+ * @param ref - environment-variable-shaped credential reference.
+ * @returns the secret value, or undefined while unconfigured.
+ */
+async function resolveApiKey(ctx, ref) {
+  const credentials = ctx.get("credentials");
+  if (credentials !== undefined && typeof credentials.resolve === "function") {
+    const resolved = await credentials.resolve(ref);
+    return typeof resolved?.value === "string" ? resolved.value : undefined;
+  }
+  return process.env[ref];
+}
+
 // Named exports only: DSH's loader unwraps a module namespace to `default`
 // when one exists, which would drop `Config` and the settings page with it.
 // A namespace carrying `apply` + `Config` is the shape the loader keeps.
@@ -645,18 +716,35 @@ export function apply(ctx, config = {}) {
     ctx.inject(services, (ictx) => {
       if (wantVideoProvider) {
         guarded(() => {
+          // Origin precedence: an explicit `origins` list, then an explicit
+          // single `baseURL`, then the endpoints the user configured inside
+          // DSH, then the built-in default the adapter falls back to. Detection
+          // runs here, after `llm` is mounted, so the provider registry is
+          // populated by the time it is read.
+          const explicitOrigins = Array.isArray(videoCfg.origins) && videoCfg.origins.length > 0;
+          const explicitBaseURL = typeof videoCfg.baseURL === "string" && videoCfg.baseURL.trim().length > 0;
+          let adapterConfig = videoCfg;
+          let originSource = explicitOrigins ? "configured origins" : explicitBaseURL ? "configured endpoint" : "built-in default";
+          if (!explicitOrigins && !explicitBaseURL) {
+            const detected = detectOrigins(ctx);
+            if (detected.length > 0) {
+              adapterConfig = { ...videoCfg, origins: detected };
+              originSource = "detected providers";
+            }
+          }
           const adapter = createVideoAdapter({
             LlmAdapter,
             LlmError,
             attributionHeaders,
             getAttachments: () => ictx.get("attachments"),
-            config: videoCfg,
+            resolveApiKey: (origin, ref) => resolveApiKey(ctx, ref),
+            config: adapterConfig,
           });
           videoAdapter = adapter;
           const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
-          const originCount = Array.isArray(videoCfg.origins) && videoCfg.origins.length > 0 ? videoCfg.origins.length : 1;
-          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) with video support across ${originCount} origin${originCount === 1 ? "" : "s"}`);
+          const originCount = Array.isArray(adapterConfig.origins) && adapterConfig.origins.length > 0 ? adapterConfig.origins.length : 1;
+          console.log(`[watch-video] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) across ${originCount} origin${originCount === 1 ? "" : "s"} (${originSource})`);
         });
         registerModelsRoute(ctx, () => videoAdapter);
       }

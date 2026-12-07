@@ -29,7 +29,10 @@
 import fs from "node:fs/promises";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
-const CATALOG_TTL_MS = 5000;
+  const CATALOG_TTL_MS = 5000;
+  // A dead origin stays remembered this long so the picker does not stall on
+  // its timeout every five seconds while the person is choosing a model.
+  const FAILURE_TTL_MS = 30_000;
 const CATALOG_TIMEOUT_MS = 8000;
 const DEFAULT_INPUT_MODALITIES = ["text", "image", "video"];
 
@@ -302,8 +305,27 @@ export function createVideoAdapter(deps) {
   const defaultApiKeyEnv = config.apiKeyEnv ?? "VIDEO_PROVIDER_API_KEY";
   const maxTokensDefault = number(config.maxTokens) ?? 8192;
 
-  function originHeaders(origin, extra) {
-    const key = process.env[origin.apiKeyEnv ?? defaultApiKeyEnv];
+  /**
+   * Resolve one origin's API key. The harness credentials service wins when it
+   * is mounted (a stored key may not live in the environment); the environment
+   * is only consulted when nothing else can answer.
+   */
+  async function originKey(origin) {
+    const ref = origin.apiKeyEnv ?? defaultApiKeyEnv;
+    if (typeof deps.resolveApiKey === "function") {
+      try {
+        const value = await deps.resolveApiKey(origin, ref);
+        if (typeof value === "string" && value.length > 0) return value;
+      } catch {
+        // A credential-store failure must not take the catalog down; fall back
+        // to the environment the way a service-less composition does.
+      }
+    }
+    return process.env[ref];
+  }
+
+  async function originHeaders(origin, extra) {
+    const key = await originKey(origin);
     return {
       ...attributionHeaders?.() ?? {},
       ...typeof key === "string" && key.length > 0 ? { authorization: `Bearer ${key}` } : {},
@@ -315,6 +337,7 @@ export function createVideoAdapter(deps) {
   class VideoAdapter extends LlmAdapter {
     #catalog = undefined;
     #catalogAt = 0;
+    #failures = new Map();
     #byId = new Map();
     #raw = [];
     #forcedSignature = "";
@@ -337,7 +360,7 @@ export function createVideoAdapter(deps) {
       signal?.addEventListener?.("abort", relay, { once: true });
       try {
         const response = await fetch(`${origin.baseURL}/models`, {
-          headers: originHeaders(origin),
+          headers: await originHeaders(origin),
           signal: controller.signal,
         });
         if (!response.ok) {
@@ -368,10 +391,20 @@ export function createVideoAdapter(deps) {
       const byId = new Map();
       const entries = [];
       const failures = [];
+      const now = Date.now();
       const results = await Promise.all(origins.map(async (origin) => {
+        const endpoint = trimBase(origin.baseURL);
+        const remembered = this.#failures.get(endpoint);
+        if (remembered !== undefined && now - remembered.at < FAILURE_TTL_MS) {
+          failures.push({ origin, error: remembered.error });
+          return undefined;
+        }
         try {
-          return { origin, models: await this.#fetchOriginCatalog(origin, signal) };
+          const models = await this.#fetchOriginCatalog(origin, signal);
+          this.#failures.delete(endpoint);
+          return { origin, models };
         } catch (error) {
+          this.#failures.set(endpoint, { at: Date.now(), error });
           failures.push({ origin, error });
           return undefined;
         }
@@ -490,7 +523,7 @@ export function createVideoAdapter(deps) {
       body.model = target.upstreamId;
       const response = await fetch(`${target.origin.baseURL}/chat/completions`, {
         method: "POST",
-        headers: originHeaders(target.origin, { "content-type": "application/json", accept: "text/event-stream" }),
+        headers: await originHeaders(target.origin, { "content-type": "application/json", accept: "text/event-stream" }),
         body: JSON.stringify(body),
         signal: options.signal,
       });

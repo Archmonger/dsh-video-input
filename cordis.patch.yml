@@ -30,11 +30,18 @@
 #   provider         provider id to register (default video-compatible); must not
 #                    collide with a provider llm-pi-ai already owns
 #   providerName     display name in the model picker (default "Video Compatible Models")
-#   baseURL          OpenAI-compatible base URL (default http://127.0.0.1:8080/v1)
+#   Origins are auto-detected: by default the route aggregates the endpoints of
+#   every OpenAI-compatible provider the user configured in DSH (their baseURL
+#   and API-key reference are read from the provider profiles, and the key is
+#   resolved through the credential store). Each model title is suffixed with
+#   the provider it came from, e.g. "Qwen4-35B-A3B [local-basalt]". Two optional
+#   overrides remain:
+#   baseURL          a single endpoint to use instead of auto-detection
+#                    (default when nothing is detected: http://127.0.0.1:8080/v1)
 #   origin           label for that single endpoint, shown as `Name [origin]`
 #                    in the model picker (optional; no label when omitted)
 #   origins          list of {provider, baseURL, apiKeyEnv?, headers?, models?, force?}
-#                    rows. When present it replaces `baseURL`/`origin`: the route
+#                    rows, replacing auto-detection entirely. The route
 #                    aggregates every row's video-capable models, suffixes each
 #                    title with its row's `provider` label, keeps ids unique
 #                    across rows, and routes each call back to the row the
@@ -65,11 +72,10 @@
           force: false
           provider: video-compatible
           providerName: Video Compatible Models
-          baseURL: http://127.0.0.1:8080/v1
-          # Label shown after each model title, e.g. "Qwen4-35B-A3B [local-basalt]".
-          origin: local-basalt
-          # To aggregate several endpoints into this one picker group instead,
-          # drop baseURL/origin above and use e.g.:
+          # No baseURL/origin here: origins are auto-detected from the providers
+          # configured in DSH. To pin endpoints explicitly instead, uncomment:
+          # baseURL: http://127.0.0.1:8080/v1
+          # origin: local-basalt
           # origins:
           #   - provider: local-basalt
           #     baseURL: http://127.0.0.1:8080/v1

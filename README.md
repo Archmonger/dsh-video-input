@@ -29,7 +29,7 @@ The provider id must not collide with a route `llm-pi-ai` already owns; the plug
 ## Requirements
 
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
-- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`, reachable at `video.baseURL` (default `http://127.0.0.1:8080/v1`) or listed under `video.origins`.
+- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`).
 - **For audio transcription (optional):**
   - The SenseVoice + Silero VAD ONNX models, which DSH's own dictation feature already downloads to `~/.dsh/speech-to-text/sensevoice/` — if you have used dictation once, audio just works.
   - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
@@ -63,15 +63,19 @@ and add to your profile's `cordis.patch.yml`:
           enabled: true
           provider: video-compatible  # provider id registered by the plugin
           providerName: Video Compatible Models
-          baseURL: http://127.0.0.1:8080/v1
-          origin: local-basalt        # model titles become "Name [local-basalt]"
+          # No baseURL/origin: origins are auto-detected from the
+          # OpenAI-compatible providers configured in DSH, and every model
+          # title is suffixed with the provider it came from, e.g.
+          # "Qwen4-35B-A3B [local-basalt]".
           maxTokens: 8192
           fps: 2                      # video sampling rate
           # maxFrames: 16             # video sampling cap (default: UNSET — the backend samples duration×fps itself)
           # apiKeyEnv: VIDEO_PROVIDER_API_KEY
           # maxBytes: 536870912         # largest file sent inline
-          # Aggregate several endpoints into this one picker group instead of
-          # the single baseURL/origin above:
+          # Pin the endpoints explicitly instead of auto-detecting them:
+          # baseURL: http://127.0.0.1:8080/v1
+          # origin: local-basalt        # model titles become "Name [local-basalt]"
+          # ...or aggregate several endpoints into this one picker group:
           # origins:
           #   - provider: local-basalt
           #     baseURL: http://127.0.0.1:8080/v1
@@ -86,14 +90,22 @@ and add to your profile's `cordis.patch.yml`:
         # modelDirectory / vadModelPath / dataRoot / ffmpegPath / ffprobePath
 ```
 
-`origin` is only a label: it does not have to match a provider id elsewhere in
-the profile. With `origins`, the route fetches each row's catalog, keeps the
-models that declare `video` (or the row's `models` whitelist / `force`), and
-suffixes every title with its row's `provider` — so two endpoints serving the
-same model id show up as `Qwen4-35B-A3B [local-basalt]` and
-`Qwen4-35B-A3B [litellm]`. Selecting one sends the call back to that row's
-`baseURL`. A row that is down is skipped; the catalog only fails when every
-row fails.
+**Origins are auto-detected.** For every provider configured in DSH with its
+own `baseURL` (the `llm-pi-ai` providers in your profile, whether declared in
+the plugin config or added as a provider row), the plugin reads that endpoint
+and its API-key reference from the provider profile, resolving the key through
+DSH's credential store (falling back to the environment). The route fetches
+each endpoint's catalog, keeps the models that declare `video` (or the
+per-model `forceModels` ticks), and suffixes every title with the provider it
+came from — so two endpoints serving the same model id show up as
+`Qwen4-35B-A3B [local-basalt]` and `Qwen4-35B-A3B [litellm]`. Selecting one
+sends the call back to that endpoint. An endpoint that is down is skipped (and
+not re-probed for 30 s); the catalog only fails when every endpoint fails. A
+provider that keeps its models on a native API (no `baseURL`) is not probed.
+
+`video.baseURL` + `video.origin` and the `video.origins` list remain as
+overrides: they take precedence over auto-detection, and `origin` is only a
+label — it does not have to match a provider id elsewhere in the profile.
 
 `video.force` and `video.forceModels` are the escape hatches for a backend that
 accepts video parts without declaring the `video` modality. `forceModels` entries
