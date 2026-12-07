@@ -20,9 +20,10 @@
 # video:            native video piping for an OpenAI-compatible server that
 #                   advertises architecture.input_modalities ["video"].
 #   enabled          register the provider at all (default true)
-#   force            escape hatch: force video mode even when the backend
-#                    doesn't declare `video` in input_modalities (default false);
-#                    live-editable from the plugin's settings page
+#   force            permission gate for the per-model escape hatch: allows
+#                    ticking models that don't declare `video` in
+#                    input_modalities (default false); it does not force video
+#                    on by itself. Live-editable from the settings page.
 #   forceModels      per-model escape hatch, `<origin>:<backend model id>` entries
 #                    (e.g. local-basalt:Qwen4-35B-A3B) ticked on the settings
 #                    page; a named model is treated as video-capable and shows up
@@ -65,10 +66,10 @@
         maxAudioSeconds: 300
         video:
           enabled: true
-          # Escape hatch: force video mode even when the backend doesn't declare
-          # `video` in input_modalities (auto-detection failed). Default false.
-          # Prefer ticking individual models in Settings → Watch Video, which
-          # writes video.forceModels; this row-wide switch forces every model.
+          # Permission gate: allow ticking models that don't declare `video` in
+          # input_modalities (auto-detection failed). Default false. It does not
+          # force video on by itself — tick the models in Settings → Watch
+          # Video, which writes video.forceModels.
           force: false
           provider: video-compatible
           providerName: Video Compatible Models

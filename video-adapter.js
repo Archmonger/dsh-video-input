@@ -68,8 +68,10 @@ function normalizeOrigin(raw, fallback = {}) {
     provider,
     baseURL: trimBase(source.baseURL ?? fallback.baseURL),
     apiKeyEnv,
-    // A row inherits the top-level `force` unless it states its own.
-    force: source.force === true || (source.force === undefined && fallback.force === true),
+    // Only a row's own `force` makes it video-serving; the top-level
+    // `video.force` is a permission gate for per-model ticks, not a blanket
+    // switch, so it is deliberately not inherited here.
+    force: source.force === true,
     models: Array.isArray(source.models)
       ? source.models.filter((model) => typeof model === "string" && model.length > 0)
       : [],
@@ -342,11 +344,16 @@ export function createVideoAdapter(deps) {
     #raw = [];
     #forcedSignature = "";
 
-    /** The per-model force list, read live so settings-page edits apply at once. */
+    /**
+     * The per-model force list plus the permission gate, both read live so a
+     * settings-page edit applies at once. `video.force` only *allows* forcing a
+     * model that does not declare video; the tick itself is `forceModels`.
+     */
     #forced() {
+      const allowed = live(config.force) === true;
       const list = live(config.forceModels);
       const keys = Array.isArray(list) ? list.filter((key) => typeof key === "string" && key.length > 0) : [];
-      return { keys, set: new Set(keys), signature: keys.join("\n") };
+      return { allowed, keys, set: new Set(keys), signature: `${allowed ? "1" : "0"}|${keys.join("\n")}` };
     }
 
     providerInfo(provider) {
@@ -391,6 +398,9 @@ export function createVideoAdapter(deps) {
       const byId = new Map();
       const entries = [];
       const failures = [];
+      // A tick only counts while forcing is allowed; turning the gate off
+      // leaves the ticks stored but stops them from making a model video-capable.
+      const active = forced.allowed ? forced.set : new Set();
       const now = Date.now();
       const results = await Promise.all(origins.map(async (origin) => {
         const endpoint = trimBase(origin.baseURL);
@@ -413,7 +423,7 @@ export function createVideoAdapter(deps) {
       for (const result of results) {
         if (result === undefined) continue;
         for (const base of result.models) {
-          if (!originKeeps(result.origin, base, forced.set)) continue;
+          if (!originKeeps(result.origin, base, active)) continue;
           const entry = catalogEntry(result.origin, base, usedIds);
           entries.push(entry);
           byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
@@ -445,6 +455,7 @@ export function createVideoAdapter(deps) {
         origins: this.#raw.map(({ origin, models }) => ({
           provider: origin.provider ?? null,
           baseURL: origin.baseURL,
+          force: origin.force,
           models: models.map((base) => ({
             id: base.id,
             name: base.name,
@@ -454,15 +465,28 @@ export function createVideoAdapter(deps) {
             key: forceKey(origin, base.id),
           })),
         })),
+        allowed: forced.allowed,
         forceModels: forced.keys,
       };
     }
 
-    /** Whether the selected catalog model is force-ticked for video input. */
+    /**
+     * Whether the selected catalog model is force-ticked for video input. A
+     * tick only counts while `video.force` allows forcing.
+     */
     isForcedVideo(modelId) {
       const target = this.#byId.get(modelId);
       if (target === undefined) return false;
-      return this.#forced().set.has(forceKey(target.origin, target.upstreamId));
+      const forced = this.#forced();
+      return forced.allowed && forced.set.has(forceKey(target.origin, target.upstreamId));
+    }
+
+    /** Whether this route treats a model as video-capable, declared or ticked. */
+    acceptsVideo(modelId) {
+      const target = this.#byId.get(modelId);
+      if (target === undefined) return false;
+      if (target.origin.force) return true;
+      return this.isForcedVideo(modelId);
     }
 
     async listModels(provider) {

@@ -107,11 +107,15 @@ provider that keeps its models on a native API (no `baseURL`) is not probed.
 overrides: they take precedence over auto-detection, and `origin` is only a
 label — it does not have to match a provider id elsewhere in the profile.
 
-`video.force` and `video.forceModels` are the escape hatches for a backend that
-accepts video parts without declaring the `video` modality. `forceModels` entries
-are `<origin>:<backend model id>` — the same keys the settings page writes when
-you tick a model. Either escape hatch only affects models served by this
-plugin's own provider; other providers' adapters never carry video parts.
+`video.force` is a permission gate, not a blanket switch: it *allows* marking
+individual models as video-capable when their backend accepts video parts
+without declaring the `video` modality. It never forces video on by itself.
+`video.forceModels` holds the models you actually ticked — `<origin>:<backend
+model id>` entries, the same keys the settings page writes. A ticked model only
+counts while `video.force` is on (or its origin row sets `force: true`, an
+explicit "every model on this endpoint serves video"). The escape hatch only
+affects models served by this plugin's own provider; other providers' adapters
+never carry video parts.
 
 Restart the harness (plugin modules are imported at boot; toggling the entry is not enough), open a **new session** (tool sets snapshot at session start), then either pick the `Video Compatible Models` provider in the model picker for native video, or stay on any vision route for frames:
 
@@ -125,16 +129,17 @@ The plugin ships its own page, so the two knobs people flip at runtime do not
 need a config edit and a restart. Open **Settings → Watch Video**, or the same
 page from the plugin's row in **Plugins**:
 
-- **Video input → Force video mode for every model** — the blunt escape hatch
-  for a deployment where every model behind the configured origins is known to
-  accept video parts but does not list `video` in its model card. It is the live
-  form of `video.force`.
+- **Video input → Allow forcing video mode** — the permission switch for the
+  per-model toggles. While it is off, models whose backend does not declare
+  `video` cannot be ticked; while it is on, you can mark the specific models
+  that accept video parts despite their model card. It does not force video on
+  by itself. It is the live form of `video.force`.
 - **Video input → Models** — one toggle per model the configured origins
   advertise, including models the video filter currently hides. Ticking one
-  treats that model as video-capable, so it appears in **Video Compatible
-  Models** and native video parts are sent to it. These are the live form of
-  `video.forceModels`; models whose backend already declares `video` are marked
-  *auto* and need no tick. The list is read from the plugin's own
+  (with forcing allowed) treats that model as video-capable, so it appears in
+  **Video Compatible Models** and native video parts are sent to it. These are
+  the live form of `video.forceModels`; models whose backend already declares
+  `video` are marked *auto* and need no tick. The list is read from the plugin's own
   `/api/watch-video/models` route, because the Host's model catalog only shows
   the already-filtered models of other adapters.
 - **Speech recognition → Transcribe audio** — the live form of

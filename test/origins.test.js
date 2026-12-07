@@ -75,20 +75,22 @@ async function collect(iterable) {
   return chunks;
 }
 
-test("resolveOrigins expands origins, inherits force, and labels a single endpoint", () => {
+test("resolveOrigins expands origins, keeps force per row, and labels a single endpoint", () => {
   const multi = resolveOrigins({
     force: true,
     baseURL: "http://fallback/v1/",
     origins: [
       { provider: "local-basalt", baseURL: "http://127.0.0.1:8080/v1/" },
-      { provider: "litellm", baseURL: "http://specter-nebula:4000/v1", force: false, models: ["Qwen4-35B-A3B", 7] },
+      { provider: "litellm", baseURL: "http://specter-nebula:4000/v1", force: true, models: ["Qwen4-35B-A3B", 7] },
     ],
   });
   assert.equal(multi.length, 2);
   assert.equal(multi[0].baseURL, "http://127.0.0.1:8080/v1");
-  assert.equal(multi[0].force, true, "inherits top-level force");
+  // The top-level `force` is a permission gate, not a blanket switch: a row
+  // without its own `force` does not serve every model as video.
+  assert.equal(multi[0].force, false, "top-level force is not inherited");
   assert.deepEqual(multi[0].models, []);
-  assert.equal(multi[1].force, false, "its own force wins");
+  assert.equal(multi[1].force, true, "a row's own force applies");
   assert.deepEqual(multi[1].models, ["Qwen4-35B-A3B"], "non-string whitelist rows are dropped");
 
   const single = resolveOrigins({ baseURL: "http://127.0.0.1:8080/v1", origin: "local-basalt" });
@@ -251,7 +253,7 @@ test("a per-model force reveals a hidden model and lists every raw model", async
 
   const adapter = adapterFor(
     [{ provider: "local-basalt", baseURL: server.baseURL }],
-    { forceModels: ["local-basalt:Qwen4-35B-A3B"] },
+    { force: true, forceModels: ["local-basalt:Qwen4-35B-A3B"] },
   );
 
   const models = await adapter.listModels("video-compatible");
@@ -274,4 +276,43 @@ test("a per-model force reveals a hidden model and lists every raw model", async
     "the settings page sees hidden models too",
   );
   assert.deepEqual(described.forceModels, ["local-basalt:Qwen4-35B-A3B"]);
+  assert.equal(described.allowed, true);
+  assert.equal(adapter.acceptsVideo("Qwen4-35B-A3B"), true);
+  assert.equal(adapter.acceptsVideo("Declared-Video"), false, "declared video is handled by the modality check, not the escape hatch");
+});
+
+test("force only permits ticking; it does not make every model video-capable", async (t) => {
+  const server = await listen((req, res) => {
+    if (req.url === "/v1/models") {
+      return json(res, catalog([
+        { id: "text-only", name: "text-only", architecture: { input_modalities: ["text", "image"] } },
+        videoModel("Declared-Video"),
+      ]));
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => close(server.server));
+
+  const permitted = adapterFor([{ provider: "local-basalt", baseURL: server.baseURL }], { force: true });
+  const models = await permitted.listModels("video-compatible");
+  assert.deepEqual(models.map((model) => model.name), ["Declared-Video [local-basalt]"]);
+  const described = await permitted.describeOrigins();
+  assert.equal(described.allowed, true);
+  assert.deepEqual(
+    described.origins[0].models.map((row) => [row.id, row.video, row.forced]),
+    [["text-only", false, false], ["Declared-Video", true, false]],
+    "the settings page still lists the unticked model",
+  );
+  assert.equal(permitted.acceptsVideo("text-only"), false);
+
+  // A tick without permission is stored but inert: the catalog must not grow
+  // and the route must not claim the model accepts video.
+  const denied = adapterFor(
+    [{ provider: "local-basalt", baseURL: server.baseURL }],
+    { forceModels: ["local-basalt:text-only"] },
+  );
+  const deniedModels = await denied.listModels("video-compatible");
+  assert.deepEqual(deniedModels.map((model) => model.name), ["Declared-Video [local-basalt]"]);
+  assert.equal(denied.isForcedVideo("text-only"), false);
+  assert.equal((await denied.describeOrigins()).allowed, false);
 });

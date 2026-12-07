@@ -1,8 +1,9 @@
 // dsh-watch-video, browser half: the plugin's own page in the Settings menu.
 //
 // Two things live here:
-// - "Video input": the force-video escape hatch, for a backend that is
-//   video-capable but does not declare `video` in its model input modalities.
+// - "Video input": the permission switch that lets individual models be
+//   marked video-capable when their backend does not declare `video` in the
+//   model's input modalities, plus one toggle per advertised model.
 // - "Speech recognition": the SenseVoice readiness the watch_video tool uses
 //   for audio, with the same download the dictation feature performs. The
 //   download is NOT reimplemented: this page calls the Host's speech Remote
@@ -97,7 +98,7 @@ window.__ModuleLoader__.load({
      * just-ticked model shows up as forced without a page reload.
      */
     function useOriginModels(revision) {
-      const [state, setState] = React.useState({ status: "loading", origins: [], error: null });
+      const [state, setState] = React.useState({ status: "loading", origins: [], allowed: false, error: null });
       React.useEffect(() => {
         let cancelled = false;
         const controller = typeof AbortController === "function" ? new AbortController() : undefined;
@@ -112,16 +113,22 @@ window.__ModuleLoader__.load({
             const body = await response.json().catch(() => null);
             if (cancelled) return;
             if (!response.ok || body?.ok !== true) {
-              setState({ status: "error", origins: [], error: body?.error ?? `HTTP ${response.status}` });
+              setState({ status: "error", origins: [], allowed: false, error: body?.error ?? `HTTP ${response.status}` });
               return;
             }
-            setState({ status: "ready", origins: body.value?.origins ?? [], error: null });
+            setState({
+              status: "ready",
+              origins: body.value?.origins ?? [],
+              allowed: body.value?.allowed === true,
+              error: null,
+            });
           })
           .catch((failure) => {
             if (cancelled) return;
             setState({
               status: "error",
               origins: [],
+              allowed: false,
               error: failure instanceof Error ? failure.message : String(failure),
             });
           });
@@ -240,6 +247,7 @@ window.__ModuleLoader__.load({
       const value = snap.value ?? {};
       const forceVideo = value.video?.force === true;
       const forceModels = Array.isArray(value.video?.forceModels) ? value.video.forceModels : [];
+      const allowed = forceVideo || models.allowed === true;
       const transcribe = value.transcribeAudio !== false;
 
       const write = React.useCallback(async (action, failureText) => {
@@ -292,20 +300,20 @@ window.__ModuleLoader__.load({
           h("h2", { className: "dwv-title", id: "dwv-video-title" }, "Video input"),
           h("div", { className: "dwv-row" },
             h("div", { className: "dwv-text" },
-              h("span", { className: "dwv-label", id: "dwv-force-label" }, "Force video mode for every model"),
+              h("span", { className: "dwv-label", id: "dwv-force-label" }, "Allow forcing video mode"),
               h("span", { className: "dwv-desc" },
-                "Send the whole video to the model even when the backend does not declare video input. " +
-                "Turn this on only when every model behind these origins is known to accept video parts. " +
-                "Prefer ticking the individual models below."),
+                "Let you mark individual models below as video-capable even when their backend does not declare " +
+                "video input. It does not force video on by itself — tick the specific models that accept video " +
+                "parts once this is on."),
             ),
-            h("div", { className: "dwv-toggle" }, switchControl(forceVideo, toggleForce, "Force video mode for every model", !ready || busy)),
+            h("div", { className: "dwv-toggle" }, switchControl(forceVideo, toggleForce, "Allow forcing video mode", !ready || busy)),
           ),
           h("div", { className: "dwv-models", role: "group", "aria-labelledby": "dwv-models-title" },
             h("span", { className: "dwv-label", id: "dwv-models-title" }, "Models"),
             h("span", { className: "dwv-desc" },
-              "One toggle per model the configured origins advertise. Ticked models are treated as video-capable " +
-              "and appear in Video Compatible Models even when their backend does not declare video input. " +
-              "Models whose backend already declares video are marked automatic and need no tick."),
+              "One toggle per model the configured origins advertise. Models whose backend already declares video " +
+              "are marked automatic and need no tick. Ticking another model treats it as video-capable so it " +
+              "appears in Video Compatible Models; that is only possible while “Allow forcing video mode” is on."),
             models.status === "loading"
               ? h("p", { className: "dwv-note" }, "Reading the models each origin advertises…")
               : models.status === "error"
@@ -323,22 +331,24 @@ window.__ModuleLoader__.load({
                       ? h("p", { className: "dwv-note" }, "This origin advertises no models.")
                       : origin.models.map((model) => {
                         const automatic = model.video === true;
-                        const checked = automatic || model.forced === true;
+                        const forced = allowed && model.forced === true;
+                        const checked = automatic || forced;
+                        const disabled = automatic || !ready || busy || !allowed;
                         const label = `${origin.provider ?? origin.baseURL}: ${model.name}`;
                         return h("div", {
                           className: "dwv-model",
                           key: model.key,
-                          "data-disabled": automatic || !ready || busy ? "true" : "false",
+                          "data-disabled": disabled ? "true" : "false",
                           onClick: () => {
-                            if (automatic || !ready || busy) return;
+                            if (disabled) return;
                             toggleModel(model.key, !model.forced);
                           },
                         },
                           h("span", { className: "dwv-toggle", onClick: (event) => { event.stopPropagation(); } },
-                            switchControl(checked, (next) => { toggleModel(model.key, next); }, label, automatic || !ready || busy)),
+                            switchControl(checked, (next) => { toggleModel(model.key, next); }, label, disabled)),
                           h("span", { className: "dwv-model-name", title: model.id }, model.name),
                           automatic ? h("span", { className: "dwv-badge" }, "auto") : null,
-                          model.forced ? h("span", { className: "dwv-badge" }, "forced") : null,
+                          forced ? h("span", { className: "dwv-badge" }, "forced") : null,
                         );
                       })),
                   ),

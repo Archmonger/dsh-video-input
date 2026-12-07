@@ -57,8 +57,9 @@ try {
       force: Schema.boolean()
         .default(false)
         .description(
-          "Escape hatch: send video parts even when the backend does not declare `video` in the model's " +
-            "input modalities. Use it when auto-detection wrongly reports a video-capable model as text/image only.",
+          "Allow forcing video mode on models that do not report `video` compatibility. While this is off, " +
+            "the per-model toggles are disabled for such models; while it is on, you can tick them so this route " +
+            "treats them as video-capable. It does not force video on by itself.",
         )
         .volatile(),
       forceModels: Schema.array(Schema.string())
@@ -66,7 +67,7 @@ try {
         .description(
           "Per-model escape hatch: `<origin>:<backend model id>` entries ticked in the settings page. A model " +
             "named here is treated as video-capable and appears in Video Compatible Models even when the backend " +
-            "does not declare the `video` modality.",
+            "does not declare the `video` modality — provided `force` allows forcing.",
         )
         .volatile(),
     }),
@@ -319,19 +320,14 @@ async function watchVideo(ctx, cfg, args, exec, getAdapter) {
       }
     }
   }
-  // `force` / `forceModels` are the escape hatch for when auto-detection fails:
-  // the model IS video-capable but the backend didn't declare it in
-  // input_modalities. The row-wide switch forces every model; the per-model list
-  // (ticked in the settings page) forces just the models named there. The
-  // enabled + provider checks above still apply, so this only forces video on
-  // the plugin's own provider.
-  const forcedModels = live(videoCfg.forceModels);
+  // `forceModels` is the escape hatch for when auto-detection fails: the model
+  // IS video-capable but the backend didn't declare it in input_modalities. A
+  // model counts only when the adapter says so — it was ticked in the settings
+  // page AND `video.force` allows forcing (or its origin row sets `force`).
+  // The enabled + provider checks above still apply, so this only forces video
+  // on the plugin's own provider.
   const forceVideo =
-    live(videoCfg.force) === true ||
-    (Array.isArray(forcedModels) &&
-      forcedModels.length > 0 &&
-      modelInfo !== undefined &&
-      getAdapter?.()?.isForcedVideo(modelInfo.id) === true);
+    modelInfo !== undefined && getAdapter?.()?.acceptsVideo(modelInfo.id) === true;
   const videoCapable =
     videoCfg.enabled !== false &&
     LlmAdapter !== null &&
