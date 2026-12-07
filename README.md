@@ -99,6 +99,32 @@ Restart the harness (plugin modules are imported at boot; toggling the entry is 
 watch_video path=/path/to/clip.mp4 max_frames=8
 ```
 
+## Settings page
+
+The plugin ships its own page, so the two knobs people flip at runtime do not
+need a config edit and a restart. Open **Settings → Watch Video**, or the same
+page from the plugin's row in **Plugins**:
+
+- **Video input → Force video mode** — the escape hatch for a backend that is
+  video-capable but does not list `video` in its model card. It is the live
+  form of `video.force`; toggling it applies to the next call.
+- **Speech recognition → Transcribe audio** — the live form of
+  `transcribeAudio`. Each call can still opt out with `transcribe=false`.
+- **Speech recognition → models** — shows the SenseVoice readiness DSH uses
+  for dictation and offers **Download models** when they are missing, with a
+  source picker (Hugging Face or its mirror), byte progress, cancel and retry.
+  The download is performed by the Host's speech service, not by this plugin,
+  so it lands in the same `~/.dsh/speech-to-text/sensevoice` directory
+  dictation uses: a download started here (or there) is joined, verified and
+  never fetched twice. That is exactly the model directory `watch_video`
+  reads, so once the card says *Models installed*, transcription works with no
+  extra setup.
+
+The speech card needs the voice-input deployment (the speech Remote); without
+it the page still renders and the video section keeps working. The page is
+plain JavaScript loaded by the shell's module table, so no client build step
+is involved.
+
 ## Tool reference
 
 | Param | Type | Default | Meaning |

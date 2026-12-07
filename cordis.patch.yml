@@ -2,6 +2,10 @@
 # video path is enabled, registers an extra LLM provider that can carry video.
 #
 # Config knobs (all optional; JS defaults in index.js fill anything omitted):
+#   The two runtime knobs below (transcribeAudio, video.force) are also exposed
+#   on the plugin's own page in Settings → Watch Video; edits made there apply
+#   live, without a restart or a config edit.
+#   transcribeAudio  local SenseVoice transcript of the audio (default true)
 #   maxFrames        frames-mode cap per call (default 16); video-mode sampling cap when set
 #   frameWidth       longest-edge width in px for sampled frames (default 1024)
 #   maxAudioSeconds  transcription budget; longer audio is truncated with a note (default 300)
@@ -17,7 +21,8 @@
 #                   advertises architecture.input_modalities ["video"].
 #   enabled          register the provider at all (default true)
 #   force            escape hatch: force video mode even when the backend
-#                    doesn't declare `video` in input_modalities (default false)
+#                    doesn't declare `video` in input_modalities (default false);
+#                    live-editable from the plugin's settings page
 #   provider         provider id to register (default video-compatible); must not
 #                    collide with a provider llm-pi-ai already owns
 #   providerName     display name in the model picker (default "Video Compatible Models")

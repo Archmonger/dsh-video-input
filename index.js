@@ -33,6 +33,46 @@ import {
 } from "./watch-core.js";
 import { createVideoAdapter } from "./video-adapter.js";
 
+// Settings schema for the plugin's own page in the DSH settings menu.
+//
+// The Host only exposes a plugin's configuration to the browser when the
+// plugin exports a real Schemastery `Config` (dsh-settings reads
+// `entry.fiber.runtime.Config` and calls `toJSON()`), and it only accepts
+// live edits of fields marked `.volatile()`. The vendored copy of Schemastery
+// (plus its Cosmokit dependency) keeps this plugin installable without the
+// host's node_modules being resolvable; a missing vendor directory degrades to
+// "no settings page" instead of a broken plugin.
+let Config;
+try {
+  const { default: Schema } = await import("./vendor/schemastery/index.mjs");
+  Config = Schema.object({
+    transcribeAudio: Schema.boolean()
+      .default(true)
+      .description(
+        "Transcribe the video's audio locally with SenseVoice and give the model the transcript. " +
+          "The harness cannot transport audio to a provider, so this is the only way the model hears the video.",
+      )
+      .volatile(),
+    video: Schema.object({
+      force: Schema.boolean()
+        .default(false)
+        .description(
+          "Escape hatch: send video parts even when the backend does not declare `video` in the model's " +
+            "input modalities. Use it when auto-detection wrongly reports a video-capable model as text/image only.",
+        )
+        .volatile(),
+    }),
+  });
+} catch (error) {
+  console.warn(`[watch-video] settings schema unavailable: ${error?.message ?? error}`);
+}
+export { Config };
+
+/** Read a config value that may be a live reference (volatile field) or a plain value. */
+function live(value) {
+  return value !== null && typeof value === "object" && typeof value.get === "function" ? value.get() : value;
+}
+
 
 // The host normally injects `@deepseek-ai/dsh-tools`, but a linked install does
 // not always resolve that specifier. The registry-ready shape is simple enough
@@ -275,7 +315,7 @@ async function watchVideo(ctx, cfg, args, exec) {
   // video-capable but the backend didn't declare it in input_modalities. When
   // on, skip the modality check entirely (the enabled + provider checks above
   // still apply, so this only forces video on the plugin's own provider).
-  const forceVideo = videoCfg.force === true;
+  const forceVideo = live(videoCfg.force) === true;
   const videoCapable =
     videoCfg.enabled !== false &&
     LlmAdapter !== null &&
@@ -336,7 +376,7 @@ async function watchVideo(ctx, cfg, args, exec) {
       };
       if (meta.hasAudio) {
         result.audioCodec = meta.audioCodec;
-        const wantAsr = args.transcribe === true || (args.transcribe !== false && cfg.transcribeAudio !== false);
+        const wantAsr = args.transcribe === true || (args.transcribe !== false && live(cfg.transcribeAudio) !== false);
         if (wantAsr) {
           try {
             const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", localPath, cfg.maxAudioSeconds ?? 300, exec.signal);
@@ -441,7 +481,7 @@ async function watchVideo(ctx, cfg, args, exec) {
 
   if (meta.hasAudio) {
     result.audioCodec = meta.audioCodec;
-    const wantAsr = args.transcribe === true || (args.transcribe !== false && cfg.transcribeAudio !== false);
+    const wantAsr = args.transcribe === true || (args.transcribe !== false && live(cfg.transcribeAudio) !== false);
     if (wantAsr) {
       try {
         const wav = await extractAudio(cfg.ffmpegPath ?? "ffmpeg", file, cfg.maxAudioSeconds ?? 300, exec.signal);
@@ -526,7 +566,12 @@ function render(_args, value) {
   return parts;
 }
 
-export default function apply(ctx, config = {}) {
+export const name = "watch-video";
+
+// Named exports only: DSH's loader unwraps a module namespace to `default`
+// when one exists, which would drop `Config` and the settings page with it.
+// A namespace carrying `apply` + `Config` is the shape the loader keeps.
+export function apply(ctx, config = {}) {
   const cfg = config ?? {};
   const videoCfg = cfg.video ?? {};
   const wantVideoProvider = videoCfg.enabled !== false && LlmAdapter !== null && LlmError !== null;
