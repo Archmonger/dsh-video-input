@@ -16,6 +16,8 @@
 # video:            native video piping for an OpenAI-compatible server that
 #                   advertises architecture.input_modalities ["video"].
 #   enabled          register the provider at all (default true)
+#   force            escape hatch: force video mode even when the backend
+#                    doesn't declare `video` in input_modalities (default false)
 #   provider         provider id to register (default video-compatible); must not
 #                    collide with a provider llm-pi-ai already owns
 #   providerName     display name in the model picker (default "Video Compatible Models")
@@ -37,6 +39,9 @@
         maxAudioSeconds: 300
         video:
           enabled: true
+          # Escape hatch: force video mode even when the backend doesn't declare
+          # `video` in input_modalities (auto-detection failed). Default false.
+          force: false
           provider: video-compatible
           providerName: Video Compatible Models
           baseURL: http://127.0.0.1:8080/v1

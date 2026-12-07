@@ -271,12 +271,16 @@ async function watchVideo(ctx, cfg, args, exec) {
       }
     }
   }
+  // `force` is the escape hatch for when auto-detection fails: the model IS
+  // video-capable but the backend didn't declare it in input_modalities. When
+  // on, skip the modality check entirely (the enabled + provider checks above
+  // still apply, so this only forces video on the plugin's own provider).
+  const forceVideo = videoCfg.force === true;
   const videoCapable =
     videoCfg.enabled !== false &&
     LlmAdapter !== null &&
     route.provider === videoProvider &&
-    Array.isArray(modelInfo?.inputModalities) &&
-    modelInfo.inputModalities.includes("video");
+    (forceVideo || (Array.isArray(modelInfo?.inputModalities) && modelInfo.inputModalities.includes("video")));
 
   if (videoCapable) {
     const maxBytes = Number(videoCfg.maxBytes ?? 512 * 1024 * 1024);
