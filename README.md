@@ -1,5 +1,8 @@
 # dsh-video-input
 
+[![npm version](https://img.shields.io/npm/v/dsh-video-input.svg)](https://www.npmjs.com/package/dsh-video-input)
+[![license](https://img.shields.io/npm/l/dsh-video-input.svg)](LICENSE)
+
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video` tool: one call **watches** a video — from a local file or an http(s) URL — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
 
 <p align="center">
@@ -39,6 +42,12 @@ The provider id must not collide with a route `llm-pi-ai` already owns; the plug
   - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.
 
 ## Install
+
+```sh
+dsh plugin --profile web add dsh-video-input
+```
+
+Replace `web` with the profile you run (`desktop`, `cli`, …). Then restart the harness so the bundle and its client UI load.
 
 From the plugin manager inside DSH: install bundle → specify this repo (`github:Archmonger/dsh-video-input` or a local clone path).
 
@@ -190,6 +199,12 @@ Files sampled with no `at`/`interval_seconds` use evenly spaced mid-interval tim
 - `video-adapter.js` — a complete `LlmAdapter` (listModels / resolveModel / prepareCall / stream) for the video-capable provider: SSE chat-completions parser, reasoning + tool-call mapping, image data URLs, video `video_url` parts, usage/finish emission. Dependencies are injected so it runs outside Electron.
 - `index.js` — plugin entry: registers the adapter (gated on the `llm` service) plus the tool (gated on `attachments`), and `render()` emits either frames or a `{type:'video'}` block depending on the route.
 - `vendor/sherpa-onnx-node/` — Apache-2.0 JS wrapper vendored from [sherpa-onnx](https://github.com/csukuangfj/sherpa-onnx) v1.13.8 (see `NOTICE`).
+
+## Listing permission / 收录声明
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information on that site.
 
 ## License
 
