@@ -2,6 +2,8 @@
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that gives agents a `watch_video` tool: one call **watches** a video — from a local file or an http(s) URL — either the whole file is piped to a model route that genuinely supports native video input, or sampled frames arrive as image blocks the running vision model sees directly. Audio is transcribed **locally** into timestamped text in both modes (video-mode routes sample frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model).
 
+![The model picker's "Video Compatible Models" group showing a video-capable model with its origin provider](docs/model-picker.webp)
+
 ## Two modes, chosen automatically
 
 The tool inspects the *active route* before doing anything:
