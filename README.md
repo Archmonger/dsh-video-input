@@ -29,7 +29,7 @@ The provider id must not collide with a route `llm-pi-ai` already owns; the plug
 ## Requirements
 
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
-- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`).
+- **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`). A server that omits the field entirely (litellm and plain llama.cpp builds do) is treated as text + image, not guessed as video-capable — tick the model in **Settings → Watch Video** (with *Allow forcing video mode* on) or set `force: true` on its origin row.
 - **For audio transcription (optional):**
   - The SenseVoice + Silero VAD ONNX models, which DSH's own dictation feature already downloads to `~/.dsh/speech-to-text/sensevoice/` — if you have used dictation once, audio just works.
   - A `sherpa-onnx-node` runtime: either `npm install` in this directory, or on DSH desktop installs the plugin falls back to the copy bundled inside the app automatically.

@@ -114,7 +114,7 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
       videoModel("Qwen4-35B-A3B"),
       videoModel("Video-Only-Backend-Model"),
       { id: "DeepSeek-V4.1-Flash", name: "DeepSeek-V4.1-Flash", architecture: { input_modalities: ["text"] } },
-      { id: "Plain-Model" }, // no architecture -> defaults include video
+      { id: "Plain-Model" }, // no architecture -> not assumed video-capable
     ]));
     res.writeHead(404).end();
   });
@@ -129,7 +129,6 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
   const byName = new Map(models.map((model) => [model.name, model]));
 
   assert.deepEqual([...byName.keys()].sort(), [
-    "Plain-Model [litellm]",
     "Qwen4-35B-A3B [litellm]",
     "Qwen4-35B-A3B [local-basalt]",
     "Video-Only-Backend-Model [litellm]",
@@ -138,6 +137,18 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
   assert.equal(byName.get("Qwen4-35B-A3B [litellm]").id, "Qwen4-35B-A3B#litellm");
   assert.deepEqual(byName.get("Qwen4-35B-A3B [local-basalt]").badge, { text: "video", tone: "info" });
   for (const model of models) assert.equal(model.provider, "video-compatible");
+
+  // A backend that omits `architecture.input_modalities` (litellm does this
+  // for every model) is not assumed to accept video: only an explicit tick,
+  // or `force: true` on the origin row, makes such a model video-capable.
+  const described = await adapter.describeOrigins();
+  const litellmRow = described.origins.find((origin) => origin.provider === "litellm");
+  assert.equal(litellmRow.models.find((row) => row.id === "Plain-Model").video, false);
+  const forcedOrigin = adapterFor([
+    { provider: "litellm", baseURL: litellm.baseURL, force: true },
+  ]);
+  const forcedNames = (await forcedOrigin.listModels("video-compatible")).map((model) => model.name);
+  assert.ok(forcedNames.includes("Plain-Model [litellm]"), "origin force: true serves every model as video");
 
   const info = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B#litellm");
   assert.equal(info.name, "Qwen4-35B-A3B [litellm]");

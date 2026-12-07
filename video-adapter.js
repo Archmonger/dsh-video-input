@@ -34,6 +34,16 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
   // its timeout every five seconds while the person is choosing a model.
   const FAILURE_TTL_MS = 30_000;
 const CATALOG_TIMEOUT_MS = 8000;
+/**
+ * Modalities assumed when a backend's model card says nothing about them.
+ * Video is deliberately absent: most OpenAI-compatible catalogs (litellm,
+ * plain llama.cpp) omit `architecture.input_modalities`, and guessing "video"
+ * there would advertise models that cannot accept video parts at all. A video
+ * backend that omits the field is covered by the escape hatch instead — tick
+ * the model in the settings page, or set `force: true` on the origin row.
+ */
+const BASE_INPUT_MODALITIES = ["text", "image"];
+/** Modalities for an origin row that declares `force: true` (every model serves video). */
 const DEFAULT_INPUT_MODALITIES = ["text", "image", "video"];
 
 const VIDEO_PARTS = new Set(["video_url", "input_video", "video"]);
@@ -132,12 +142,12 @@ function originKeeps(origin, base, forced) {
 }
 
 /** Map one backend /v1/models entry into harness model metadata. */
-function modelEntry(provider, raw) {
+function modelEntry(provider, raw, fallback = BASE_INPUT_MODALITIES) {
   const id = String(raw?.id ?? "");
   const arch = raw?.architecture ?? {};
   const declared = Array.isArray(arch.input_modalities) ? arch.input_modalities.filter((m) => typeof m === "string") : [];
   const contextWindow = number(raw?.meta?.n_ctx) ?? number(raw?.context_length) ?? number(raw?.max_context_length);
-  const inputModalities = declared.length > 0 ? declared : DEFAULT_INPUT_MODALITIES;
+  const inputModalities = declared.length > 0 ? declared : fallback;
   const isVideo = inputModalities.includes("video");
   return {
     provider,
@@ -378,7 +388,8 @@ export function createVideoAdapter(deps) {
         }
         const body = await response.json();
         const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
-        return list.map((raw) => modelEntry(providerId, raw)).filter((entry) => entry.id.length > 0);
+        const fallback = origin.force ? DEFAULT_INPUT_MODALITIES : BASE_INPUT_MODALITIES;
+        return list.map((raw) => modelEntry(providerId, raw, fallback)).filter((entry) => entry.id.length > 0);
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener?.("abort", relay);
@@ -504,7 +515,7 @@ export function createVideoAdapter(deps) {
     async resolveModel(provider, model, signal) {
       const entries = await this.#catalogModels(signal);
       const found = entries.find((entry) => entry.id === model);
-      const base = found ?? { provider, id: model, name: model, inputModalities: DEFAULT_INPUT_MODALITIES };
+      const base = found ?? { provider, id: model, name: model, inputModalities: BASE_INPUT_MODALITIES };
       const isVideo = Array.isArray(base.inputModalities) && base.inputModalities.includes("video");
       return {
         provider,
