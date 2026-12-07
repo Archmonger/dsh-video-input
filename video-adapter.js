@@ -24,7 +24,7 @@ import fs from "node:fs/promises";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
 const CATALOG_TTL_MS = 5000;
-const DEFAULT_INPUT_MODALITIES = ["text", "image"];
+const DEFAULT_INPUT_MODALITIES = ["text", "image", "video"];
 
 const VIDEO_PARTS = new Set(["video_url", "input_video", "video"]);
 const IMAGE_PARTS = new Set(["image_url", "input_image", "image"]);
@@ -44,12 +44,15 @@ function modelEntry(provider, raw) {
   const arch = raw?.architecture ?? {};
   const declared = Array.isArray(arch.input_modalities) ? arch.input_modalities.filter((m) => typeof m === "string") : [];
   const contextWindow = number(raw?.meta?.n_ctx) ?? number(raw?.context_length) ?? number(raw?.max_context_length);
+  const inputModalities = declared.length > 0 ? declared : DEFAULT_INPUT_MODALITIES;
+  const isVideo = inputModalities.includes("video");
   return {
     provider,
     id,
     name: String(raw?.name ?? id),
     ...raw?.description ? { description: String(raw.description) } : {},
-    inputModalities: declared.length > 0 ? declared : DEFAULT_INPUT_MODALITIES,
+    inputModalities,
+    ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
     ...contextWindow ? { context: { contextWindow } } : {},
   };
 }
@@ -257,6 +260,7 @@ export function createVideoAdapter(deps) {
         name: entry.name,
         ...entry.description === undefined ? {} : { description: entry.description },
         inputModalities: entry.inputModalities,
+        ...entry.badge === undefined ? {} : { badge: entry.badge },
       }));
     }
 
@@ -264,11 +268,13 @@ export function createVideoAdapter(deps) {
       const entries = await this.#catalogModels(signal);
       const found = entries.find((entry) => entry.id === model);
       const base = found ?? { provider, id: model, name: model, inputModalities: DEFAULT_INPUT_MODALITIES };
+      const isVideo = Array.isArray(base.inputModalities) && base.inputModalities.includes("video");
       return {
         provider,
         id: model,
         name: base.name ?? model,
         inputModalities: base.inputModalities,
+        ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
         ...base.context === undefined ? {} : { context: base.context },
         defaultMaxTokens: maxTokensDefault,
       };
