@@ -26,14 +26,18 @@
 //   a backend that declares video (or a forced row) keeps video on top. A
 //   ticked model, or one on a `force: true` row, carries the picker's video
 //   tag too, so the tag and the video gate never disagree.
-// - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
-//   files for `video_url` when the caller is on localhost, so we send the
-//   absolute path (no base64 blow-up).
+// - A backend is a local server, a LAN box, or a hosted endpoint, and none of
+//   them can read this machine's files: a `video_url` carrying a local path is
+//   rejected by OpenAI-compatible servers (b-line: "unsupported media URL").
+//   So a local file is read here and inlined as a `data:` URL, capped by
+//   `video.maxBytes` (default 512 MiB). `data:`/`http(s):` sources pass through.
 // - Some backends refuse media inside a `tool` message ("a tool result cannot
 //   hold a video"), so media blocks found in a tool message are lifted into a
 //   following user message that carries the same parts.
 
 import fs from "node:fs/promises";
+import { extname } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
   const CATALOG_TTL_MS = 5000;
@@ -55,6 +59,28 @@ const DEFAULT_INPUT_MODALITIES = ["text", "image", "video"];
 
 const VIDEO_PARTS = new Set(["video_url", "input_video", "video"]);
 const IMAGE_PARTS = new Set(["image_url", "input_image", "image"]);
+
+/** Cap for inlining a local video file as a data URL; mirrors the tool's `video.maxBytes` gate (default 512 MiB). */
+const DEFAULT_MAX_INLINE_BYTES = 512 * 1024 * 1024;
+
+/** MIME per video extension, used when the block does not declare `mediaType`. */
+const VIDEO_MIME_BY_EXTENSION = new Map([
+  [".mp4", "video/mp4"],
+  [".m4v", "video/mp4"],
+  [".mov", "video/quicktime"],
+  [".webm", "video/webm"],
+  [".mkv", "video/x-matroska"],
+  [".avi", "video/x-msvideo"],
+  [".ogv", "video/ogg"],
+  [".wmv", "video/x-ms-wmv"],
+  [".flv", "video/x-flv"],
+  [".mpg", "video/mpeg"],
+  [".mpeg", "video/mpeg"],
+  [".mts", "video/mp2t"],
+  [".ts", "video/mp2t"],
+  [".3gp", "video/3gpp"],
+  [".3g2", "video/3gpp2"],
+]);
 
 function trimBase(url) {
   return String(url ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -294,8 +320,44 @@ async function imageDataUrl(attachments, ref, signal) {
   return `data:${mediaType};base64,${bytes.toString("base64")}`;
 }
 
+/** Whether a media source is a URL the backend can fetch by itself. */
+function isRemoteMediaUrl(source) {
+  return /^(?:https?|data):/i.test(source);
+}
+
+/**
+ * Read one local video file and inline it as a data URL, because a backend
+ * cannot see this machine's filesystem. Returns `{ url }`, or `{ error }`
+ * explaining why the file could not be sent — callers degrade to a text part.
+ */
+async function inlineVideoFile(source, { mediaType, maxBytes, signal }) {
+  let path = source;
+  if (/^file:/i.test(source)) {
+    try {
+      path = fileURLToPath(source);
+    } catch {
+      return { error: `cannot parse file URL: ${source}` };
+    }
+  }
+  signal?.throwIfAborted?.();
+  let bytes;
+  try {
+    bytes = await fs.readFile(path);
+  } catch (error) {
+    return { error: `cannot read ${path}: ${error?.message ?? error}` };
+  }
+  signal?.throwIfAborted?.();
+  if (bytes.byteLength > maxBytes) {
+    const mib = (n) => Math.round(n / (1024 * 1024));
+    return { error: `${path} is ${mib(bytes.byteLength)} MiB, over the ${mib(maxBytes)} MiB inline cap` };
+  }
+  const declared = typeof mediaType === "string" && mediaType.startsWith("video/") ? mediaType : undefined;
+  const mime = declared ?? VIDEO_MIME_BY_EXTENSION.get(extname(path).toLowerCase()) ?? "video/mp4";
+  return { url: `data:${mime};base64,${bytes.toString("base64")}` };
+}
+
 /** Convert one harness content block into zero or more chat-completions parts. */
-async function contentPart(block, { attachments, signal }) {
+async function contentPart(block, { attachments, signal, maxInlineBytes }) {
   switch (block?.type) {
     case "text":
       return block.text ? [{ type: "text", text: String(block.text) }] : [];
@@ -306,11 +368,32 @@ async function contentPart(block, { attachments, signal }) {
         : [{ type: "image_url", image_url: { url } }];
     }
     case "video": {
-      const source = block.path ?? block.url ?? block.source?.path ?? block.source?.url;
+      let source = block.path ?? block.url ?? block.source?.path ?? block.source?.url;
+      let mediaType = block.mediaType;
+      if ((typeof source !== "string" || source.length === 0) && block.attachment !== undefined && attachments !== undefined) {
+        // A durable attachment (e.g. a video dropped into the chat) resolves
+        // through the attachments service, the way image blocks do.
+        try {
+          source = attachments.videoHostPath?.(block.attachment) ?? attachments.fileHostPath?.(block.attachment);
+          mediaType = mediaType ?? block.attachment?.mediaType;
+        } catch {
+          source = undefined;
+        }
+      }
       if (typeof source !== "string" || source.length === 0) {
         return [{ type: "text", text: "[video attachment unavailable]" }];
       }
-      const part = { type: "video_url", video_url: { url: source } };
+      let url = source;
+      if (!isRemoteMediaUrl(source)) {
+        // The backend cannot read this machine's files: inline the video as a
+        // data URL so the request is self-contained (see the design note above).
+        const inlined = await inlineVideoFile(source, { mediaType, maxBytes: maxInlineBytes, signal });
+        if (inlined.error !== undefined) {
+          return [{ type: "text", text: `[video attachment could not be sent: ${inlined.error}]` }];
+        }
+        url = inlined.url;
+      }
+      const part = { type: "video_url", video_url: { url } };
       if (number(block.fps)) part.fps = number(block.fps);
       if (number(block.maxFrames)) part.max_frames = number(block.maxFrames);
       return [part];
@@ -329,7 +412,12 @@ function isMediaPart(part) {
 /** Serialize the harness request into one chat/completions body. */
 async function serializeRequest(options, deps) {
   const attachments = deps.getAttachments?.();
-  const context = { attachments, signal: options.signal };
+  const configuredCap = Number(deps.config?.maxBytes);
+  const context = {
+    attachments,
+    signal: options.signal,
+    maxInlineBytes: Number.isFinite(configuredCap) && configuredCap > 0 ? configuredCap : DEFAULT_MAX_INLINE_BYTES,
+  };
   const messages = [];
   const pendingMedia = [];
 

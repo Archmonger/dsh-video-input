@@ -57,7 +57,7 @@
 #   apiKeyEnv        env var holding an API key, if the server wants one
 #   maxTokens        default max output tokens (default 8192)
 #   requestTimeoutSeconds  per-request budget (default 1800)
-#   maxBytes         largest video file the tool will send inline (default 512 MiB)
+#   maxBytes         largest video file sent inline — the tool's gate and the adapter's data-URL cap (default 512 MiB)
 #   fps              video sampling rate sent to the server (default 2); frames-mode fps when set (default 1)
 #   maxFrames        video sampling cap sent to the server (default: UNSET — the backend samples duration×fps itself)
 - insert:
