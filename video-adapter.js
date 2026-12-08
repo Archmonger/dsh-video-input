@@ -23,7 +23,9 @@
 //   cap, input modalities) from the upstream DSH provider the origin label
 //   names, so a model picked here carries the same capabilities the host
 //   already knows about it on its origin route. The configured modalities win;
-//   a backend that declares video (or a forced row) keeps video on top.
+//   a backend that declares video (or a forced row) keeps video on top. A
+//   ticked model, or one on a `force: true` row, carries the picker's video
+//   tag too, so the tag and the video gate never disagree.
 // - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
 //   files for `video_url` when the caller is on localhost, so we send the
 //   absolute path (no base64 blow-up).
@@ -191,6 +193,30 @@ function forceKey(origin, modelId) {
 function originKeeps(origin, base, forced) {
   if (origin.models.length > 0) return origin.models.includes(base.id);
   return forced.has(forceKey(origin, base.id)) || origin.force || base.inputModalities.includes("video");
+}
+
+/**
+ * Whether the route treats a kept model as video-capable by force: its origin
+ * row forces the whole endpoint, or the person ticked the model on the
+ * settings page while forcing is allowed. Mirrors `acceptsVideo`, so the
+ * picker's video tag and the video gate never disagree.
+ */
+function treatedAsVideo(origin, base, active) {
+  return origin.force === true || active.has(forceKey(origin, base.id));
+}
+
+/**
+ * Give a forced model the same video tag a declared model gets. The picker
+ * reads the catalog entry, so a tick has to show up in the entry's modalities
+ * and badge — not only in the gate that decides whether video mode runs.
+ */
+function markForcedVideo(entry) {
+  if (entry.inputModalities.includes("video")) return entry;
+  return {
+    ...entry,
+    inputModalities: [...entry.inputModalities, "video"],
+    badge: { text: "video", tone: "info" },
+  };
 }
 
 /** Map one backend /v1/models entry into harness model metadata. */
@@ -548,7 +574,10 @@ export function createVideoAdapter(deps) {
         if (result === undefined) continue;
         for (const base of result.models) {
           if (!originKeeps(result.origin, base, active)) continue;
-          const entry = catalogEntry(result.origin, await this.#upstream(result.origin, base), usedIds);
+          let entry = catalogEntry(result.origin, await this.#upstream(result.origin, base), usedIds);
+          // A forced model carries the video tag in the picker, matching the
+          // gate — the tick is the person's declaration that it takes video.
+          if (treatedAsVideo(result.origin, base, active)) entry = markForcedVideo(entry);
           entries.push(entry);
           byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
         }
