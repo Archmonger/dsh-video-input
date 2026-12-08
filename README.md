@@ -119,13 +119,14 @@ provider that keeps its models on a native API (no `baseURL`) is not probed.
 **Adopted models inherit their core information from the upstream provider.**
 When an origin carries a provider label (auto-detection always does), the
 plugin asks DSH for the model info that provider already declares — the same
-source the model card reads — and merges it in: the context window and output
-cap come from the upstream profile, and the declared input modalities replace
-the route's text+image guess whenever the backend's `/v1/models` omits
-`architecture` (litellm does). A backend that declares its own modalities
-keeps them, and a `force: true` row still adds video on top of what upstream
-declares. A model the upstream profile does not declare simply keeps the
-backend's own report.
+source the model card reads, including any values customized in the settings
+menu — and merges it in: the context window, output cap, and input modalities
+all come from the upstream profile, replacing the route's text+image guess.
+The one thing the endpoint keeps a vote on is `video`: a backend that declares
+it in `architecture` (or a `force: true` row) still carries video on top of
+whatever the configured list says, because that declaration is what lets
+native video through the gate. A model the upstream profile does not declare
+simply keeps the backend's own report.
 
 `video.baseURL` + `video.origin` and the `video.origins` list remain as
 overrides: they take precedence over auto-detection, and `origin` is only a

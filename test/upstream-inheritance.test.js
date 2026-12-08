@@ -56,31 +56,32 @@ function adapterFor(origins, config = {}, extraDeps = {}) {
 
 // --- inheritUpstream merge rules -------------------------------------------
 
-test("inheritUpstream replaces a guessed modality list with the upstream declaration", () => {
+test("inheritUpstream replaces a guessed modality list with the configured one", () => {
   const base = modelEntry("video-compatible", { id: "DeepSeek-V4.1-Flash" });
   assert.deepEqual(base.inputModalities, ["text", "image"], "no architecture -> the row's guess");
-  assert.equal(base.modalitiesDeclared, false);
   const merged = inheritUpstream(base, { inputModalities: ["text"], context: { contextWindow: 524288 }, defaultMaxTokens: 32768 });
-  assert.deepEqual(merged.inputModalities, ["text"], "upstream declares text-only");
+  assert.deepEqual(merged.inputModalities, ["text"], "the upstream profile's configured list wins");
   assert.deepEqual(merged.context, { contextWindow: 524288 });
   assert.equal(merged.defaultMaxTokens, 32768);
   assert.equal(merged.badge, undefined, "no video -> no badge");
 });
 
-test("inheritUpstream keeps modalities a backend actually declared", () => {
+test("inheritUpstream lets the configured modalities win while keeping backend video", () => {
   const base = modelEntry("video-compatible", {
     id: "Qwen4-35B-A3B",
     architecture: { input_modalities: ["text", "image", "video"] },
     meta: { n_ctx: 262144 },
   });
-  assert.equal(base.modalitiesDeclared, true);
+  // The person's settings-menu row for this model lists only text — image is
+  // no longer expected of it — but the backend's video capability must survive,
+  // or native video on this origin would stop passing the gate.
   const merged = inheritUpstream(base, {
-    inputModalities: ["text", "image"],
+    inputModalities: ["text"],
     context: { contextWindow: 262144 },
     defaultMaxTokens: 32768,
   });
-  assert.deepEqual(merged.inputModalities, ["text", "image", "video"], "the endpoint vouches for video");
-  assert.deepEqual(merged.badge, { text: "video", tone: "info" });
+  assert.deepEqual(merged.inputModalities, ["text", "video"], "configured list, plus the video the backend declared");
+  assert.deepEqual(merged.badge, { text: "video", tone: "info" }, "badge follows the merged list");
   // The upstream profile is still the authority on the capacity figures.
   assert.deepEqual(merged.context, { contextWindow: 262144 });
   assert.equal(merged.defaultMaxTokens, 32768);
@@ -90,7 +91,6 @@ test("inheritUpstream keeps a forced origin's video on top of upstream modalitie
   // A `force: true` row falls back to the DEFAULT list, which includes video;
   // inheriting must not silently drop the capability the row was set up for.
   const base = modelEntry("video-compatible", { id: "Some-Model" }, ["text", "image", "video"]);
-  assert.equal(base.modalitiesDeclared, false);
   const merged = inheritUpstream(base, { inputModalities: ["text"] });
   assert.deepEqual(merged.inputModalities, ["text", "video"]);
   assert.deepEqual(merged.badge, { text: "video", tone: "info" }, "badge follows the merged list");
@@ -114,7 +114,7 @@ test("catalog inherits context, output cap, and modalities from the upstream pro
         data: [
           // litellm-style: no architecture at all.
           { id: "DeepSeek-V4.1-Flash", name: "DeepSeek-V4.1-Flash" },
-          // Declares video itself; upstream must not override the modality list.
+          // Declares video itself; the configured list wins, but video stays.
           { id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B", architecture: { input_modalities: ["text", "image", "video"] } },
         ],
       });
@@ -135,7 +135,8 @@ test("catalog inherits context, output cap, and modalities from the upstream pro
           // a pass through listModels proves the inherited list really flows.
           return { provider, id: model, inputModalities: ["text"], context: { contextWindow: 524288 }, defaultMaxTokens: 32768 };
         }
-        // The upstream profile of a model the backend already declares fully.
+        // A model the backend also declares video for: the configured
+        // text+image list wins, and the backend's video stays on top.
         return { provider, id: model, inputModalities: ["text", "image"], context: { contextWindow: 262144 }, defaultMaxTokens: 32768 };
       },
     },

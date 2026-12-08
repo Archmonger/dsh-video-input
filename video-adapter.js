@@ -22,7 +22,8 @@
 // - Adopted models inherit their core information (context window, output
 //   cap, input modalities) from the upstream DSH provider the origin label
 //   names, so a model picked here carries the same capabilities the host
-//   already knows about it on its origin route.
+//   already knows about it on its origin route. The configured modalities win;
+//   a backend that declares video (or a forced row) keeps video on top.
 // - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
 //   files for `video_url` when the caller is on localhost, so we send the
 //   absolute path (no base64 blow-up).
@@ -206,10 +207,6 @@ function modelEntry(provider, raw, fallback = BASE_INPUT_MODALITIES) {
     name: String(raw?.name ?? id),
     ...raw?.description ? { description: String(raw.description) } : {},
     inputModalities,
-    // Whether the endpoint itself vouched for these modalities. When it did
-    // not, the list is the row's guess and the upstream provider's profile
-    // may replace it (see inheritUpstream).
-    modalitiesDeclared: declared.length > 0,
     ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
     ...contextWindow ? { context: { contextWindow } } : {},
   };
@@ -217,12 +214,14 @@ function modelEntry(provider, raw, fallback = BASE_INPUT_MODALITIES) {
 
 /**
  * Merge the core metadata the upstream DSH provider declares for one model
- * into the entry adopted from its origin endpoint: the upstream profile is
- * the authority on what the model *is* (context window, output cap, declared
- * input modalities), while the backend only vouches for what it can carry
- * right now. A backend that declares its own modalities keeps them — it knows
- * its endpoint best — and a row that forces video still adds video on top of
- * whatever upstream declares. The badge follows the merged list.
+ * into the entry adopted from its origin endpoint. The upstream profile is
+ * the authority: it carries the context window, the output cap, and the
+ * input modalities the person configured in the main settings menu, so those
+ * values win over anything the endpoint's /v1/models report guesses. The one
+ * thing the endpoint keeps a vote on is `video` — a backend that declares it
+ * (or a row set up to force it) still carries video on top of whatever the
+ * config lists, because that declaration is what makes native video work.
+ * The badge follows the merged list.
  * @param base - the entry built from the backend's /v1/models report.
  * @param upstream - the resolved upstream model info, or undefined.
  * @returns the merged entry, or `base` unchanged when upstream adds nothing.
@@ -231,7 +230,7 @@ export function inheritUpstream(base, upstream) {
   if (upstream === undefined || upstream === null || typeof upstream !== "object") return base;
   const out = { ...base };
   let changed = false;
-  if (!base.modalitiesDeclared && Array.isArray(upstream.inputModalities) && upstream.inputModalities.length > 0) {
+  if (Array.isArray(upstream.inputModalities) && upstream.inputModalities.length > 0) {
     const modalities = [...upstream.inputModalities];
     if (base.inputModalities.includes("video") && !modalities.includes("video")) modalities.push("video");
     out.inputModalities = modalities;
