@@ -138,7 +138,8 @@ without declaring the `video` modality. It never forces video on by itself.
 `video.forceModels` holds the models you actually ticked — `<origin>:<backend
 model id>` entries, the same keys the settings page writes. A ticked model only
 counts while `video.force` is on (or its origin row sets `force: true`, an
-explicit "every model on this endpoint serves video"). The escape hatch only
+explicit "every model on this endpoint serves video"), and it carries the
+picker's video tag just like a declared model. The escape hatch only
 affects models served by this plugin's own provider; other providers' adapters
 never carry video parts.
 
