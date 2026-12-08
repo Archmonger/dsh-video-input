@@ -743,6 +743,31 @@ async function resolveApiKey(ctx, ref) {
   return process.env[ref];
 }
 
+/**
+ * The core metadata (context window, output cap, input modalities) that one
+ * model of an upstream DSH provider declares, so a model adopted into the
+ * video route can inherit what the host already knows about it on its origin
+ * route. The host's own resolution is the only source: it reads the provider
+ * profile the same way the model card does.
+ * @param ctx - the plugin context.
+ * @param selfProvider - this route's own provider id; resolving it would
+ * recurse into the catalog being built, so it is never asked about itself.
+ * @param provider - the upstream provider id the origin label carries.
+ * @param model - the model id the origin backend advertised.
+ * @returns the resolved model info, or undefined when nothing can answer —
+ * an undeclared model or an unavailable service simply inherits nothing.
+ */
+async function resolveUpstreamModel(ctx, selfProvider, provider, model) {
+  if (typeof provider !== "string" || provider.length === 0 || provider === selfProvider) return undefined;
+  const llm = ctx.get("llm");
+  if (llm === undefined || typeof llm.resolveModelInfo !== "function") return undefined;
+  try {
+    return await llm.resolveModelInfo(provider, model);
+  } catch {
+    return undefined;
+  }
+}
+
 // Named exports only: DSH's loader unwraps a module namespace to `default`
 // when one exists, which would drop `Config` and the settings page with it.
 // A namespace carrying `apply` + `Config` is the shape the loader keeps.
@@ -776,16 +801,19 @@ export function apply(ctx, config = {}) {
               originSource = "detected providers";
             }
           }
+          const providerId = videoCfg.provider ?? "video-compatible";
           const adapter = createVideoAdapter({
             LlmAdapter,
             LlmError,
             attributionHeaders,
             getAttachments: () => ictx.get("attachments"),
             resolveApiKey: (origin, ref) => resolveApiKey(ctx, ref),
+            // Adopted models inherit their core information from the upstream
+            // provider the origin label names (see resolveUpstreamModel below).
+            resolveUpstreamModel: (provider, model) => resolveUpstreamModel(ctx, providerId, provider, model),
             config: adapterConfig,
           });
           videoAdapter = adapter;
-          const providerId = videoCfg.provider ?? "video-compatible";
           ictx.llm.registerAdapter([providerId], adapter);
           // The catalog Remote may mount after this plugin: wait for the
           // service instead of reading it once, and let the injected scope own

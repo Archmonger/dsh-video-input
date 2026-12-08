@@ -19,6 +19,10 @@
 //   stay distinguishable (`Qwen4-35B-A3B (local-basalt)`), and a call is routed
 //   back to the origin the selected model came from. Without `origins`, the
 //   single `config.baseURL` endpoint remains the only origin.
+// - Adopted models inherit their core information (context window, output
+//   cap, input modalities) from the upstream DSH provider the origin label
+//   names, so a model picked here carries the same capabilities the host
+//   already knows about it on its origin route.
 // - A backend is a local server, a LAN box, or a hosted endpoint. It reads local
 //   files for `video_url` when the caller is on localhost, so we send the
 //   absolute path (no base64 blow-up).
@@ -202,9 +206,51 @@ function modelEntry(provider, raw, fallback = BASE_INPUT_MODALITIES) {
     name: String(raw?.name ?? id),
     ...raw?.description ? { description: String(raw.description) } : {},
     inputModalities,
+    // Whether the endpoint itself vouched for these modalities. When it did
+    // not, the list is the row's guess and the upstream provider's profile
+    // may replace it (see inheritUpstream).
+    modalitiesDeclared: declared.length > 0,
     ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
     ...contextWindow ? { context: { contextWindow } } : {},
   };
+}
+
+/**
+ * Merge the core metadata the upstream DSH provider declares for one model
+ * into the entry adopted from its origin endpoint: the upstream profile is
+ * the authority on what the model *is* (context window, output cap, declared
+ * input modalities), while the backend only vouches for what it can carry
+ * right now. A backend that declares its own modalities keeps them — it knows
+ * its endpoint best — and a row that forces video still adds video on top of
+ * whatever upstream declares. The badge follows the merged list.
+ * @param base - the entry built from the backend's /v1/models report.
+ * @param upstream - the resolved upstream model info, or undefined.
+ * @returns the merged entry, or `base` unchanged when upstream adds nothing.
+ */
+export function inheritUpstream(base, upstream) {
+  if (upstream === undefined || upstream === null || typeof upstream !== "object") return base;
+  const out = { ...base };
+  let changed = false;
+  if (!base.modalitiesDeclared && Array.isArray(upstream.inputModalities) && upstream.inputModalities.length > 0) {
+    const modalities = [...upstream.inputModalities];
+    if (base.inputModalities.includes("video") && !modalities.includes("video")) modalities.push("video");
+    out.inputModalities = modalities;
+    const isVideo = modalities.includes("video");
+    if (isVideo && out.badge === undefined) out.badge = { text: "video", tone: "info" };
+    if (!isVideo && out.badge !== undefined) delete out.badge;
+    changed = true;
+  }
+  const window = upstream.context?.contextWindow;
+  if (typeof window === "number" && window > 0 && base.context?.contextWindow !== window) {
+    out.context = { contextWindow: window };
+    changed = true;
+  }
+  const maxTokens = upstream.defaultMaxTokens;
+  if (typeof maxTokens === "number" && maxTokens > 0) {
+    out.defaultMaxTokens = maxTokens;
+    changed = true;
+  }
+  return changed ? out : base;
 }
 
 /** Resolve a durable image attachment into a data URL the backend can read. */
@@ -413,6 +459,27 @@ export function createVideoAdapter(deps) {
       return { allowed, keys, set: new Set(keys), signature: `${allowed ? "1" : "0"}|${keys.join("\n")}` };
     }
 
+    /**
+     * The core metadata the upstream DSH provider declares for one adopted
+     * model, merged over the backend's report. An origin without a provider
+     * label, a resolver that is not mounted, or a resolution failure (an
+     * undeclared model, an unavailable service) all leave the backend's own
+     * report standing alone.
+     */
+    async #upstream(origin, base) {
+      const provider = origin.provider;
+      if (typeof deps.resolveUpstreamModel !== "function") return base;
+      if (typeof provider !== "string" || provider.length === 0) return base;
+      // Never resolve this route through itself: that would recurse into the
+      // very catalog being built.
+      if (provider === providerId) return base;
+      try {
+        return inheritUpstream(base, await deps.resolveUpstreamModel(provider, base.id));
+      } catch {
+        return base;
+      }
+    }
+
     providerInfo(provider) {
       return { id: provider, name: providerName };
     }
@@ -482,7 +549,7 @@ export function createVideoAdapter(deps) {
         if (result === undefined) continue;
         for (const base of result.models) {
           if (!originKeeps(result.origin, base, active)) continue;
-          const entry = catalogEntry(result.origin, base, usedIds);
+          const entry = catalogEntry(result.origin, await this.#upstream(result.origin, base), usedIds);
           entries.push(entry);
           byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
         }
@@ -581,7 +648,9 @@ export function createVideoAdapter(deps) {
         inputModalities: base.inputModalities,
         ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
         ...base.context === undefined ? {} : { context: base.context },
-        defaultMaxTokens: maxTokensDefault,
+        // The upstream provider's per-model cap when one was inherited; the
+        // route-wide `video.maxTokens` otherwise.
+        defaultMaxTokens: base.defaultMaxTokens ?? maxTokensDefault,
       };
     }
 
