@@ -25,11 +25,11 @@ The harness content pipeline has no video block type: `dsh-llm` transports `text
 ```json
 {"role":"user","content":[
   {"type":"text","text":"[media attached by the tool result above]"},
-  {"type":"video_url","video_url":{"url":"/abs/path/clip.mp4"},"fps":2,"max_frames":16}
+  {"type":"video_url","video_url":{"url":"data:video/mp4;base64,...."},"fps":2,"max_frames":16}
 ]}
 ```
 
-Local filesystem paths are used directly (no base64 blow-up) — that works with servers that read local paths for loopback requests. For http(s) video URLs the tool first streams the file to a temp location (video mode) or hands the URL straight to ffmpeg (frames mode). A tool message cannot hold a video part, so the adapter emits the tool result as text and flushes pending media into a follow-up user message.
+A backend cannot read this machine's files — OpenAI-compatible servers accept only `data:` and `http(s):` URLs (b-line rejects a local path with "unsupported media URL") — so the adapter reads a local video file and inlines it as a base64 `data:` URL, capped by `video.maxBytes` (default 512 MiB). For http(s) video URLs the tool first streams the file to a temp location (video mode) or hands the URL straight to ffmpeg (frames mode). A tool message cannot hold a video part, so the adapter emits the tool result as text and flushes pending media into a follow-up user message.
 
 The provider id must not collide with a route `llm-pi-ai` already owns; the plugin registers `video-compatible` ("Video Compatible Models") by default, which then shows up in the model picker.
 
