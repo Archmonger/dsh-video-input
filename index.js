@@ -828,8 +828,11 @@ export function apply(ctx, config = {}) {
         });
         registerModelsRoute(ctx, () => videoAdapter);
       }
+      // Register on the outer ctx (which has `tools` from apply.inject), not on
+      // ictx — ictx is a child fiber with only ["attachments","llm"] injected,
+      // so ictx.tools would throw "cannot get property 'tools' without inject".
       guarded(() =>
-        ictx.tools.register(
+        ctx.tools.register(
           defineTool({
             name: "watch_video",
             description: toolDescription,
