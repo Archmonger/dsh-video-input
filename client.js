@@ -34,6 +34,9 @@ window.__ModuleLoader__.load({
     const Switch = primitives.Switch;
     const Button = primitives.Button;
     const StateDot = primitives.StateDot;
+    // The read-only capsule the host itself uses for model badges; the model
+    // label falls back to plain spans when the package is absent.
+    const Tag = primitives.Tag;
 
     const EMPTY_SPEECH = { catalog: null, connected: false, error: null };
 
@@ -61,6 +64,11 @@ window.__ModuleLoader__.load({
 .dwv-model { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer; }
 .dwv-model[data-disabled="true"] { cursor: default; opacity: 0.85; }
 .dwv-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dwv-picker-name { display: inline-flex; align-items: center; max-width: 100%; gap: 4px; vertical-align: baseline; white-space: nowrap; }
+.dwv-picker-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dwv-picker-tag { flex: none; display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 8px; font-size: 11px; line-height: 17px; font-weight: 500; white-space: nowrap; }
+.dwv-picker-tag[data-tone="neutral"] { background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-secondary); }
+.dwv-picker-tag[data-tone="info"] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); color: var(--dsw-alias-state-business-primary); }
 `;
 
     function installStyles() {
@@ -453,6 +461,76 @@ window.__ModuleLoader__.load({
     // Filled by apply(); the component reads them through closures.
     let speechFace = null;
 
+    // The provider id the route registers under, read from the saved plugin
+    // config so the picker label recognizes its own group. Falls back to the
+    // adapter's default when the config is not mounted yet.
+    let videoProviderId = "video-compatible";
+
+    /**
+     * Split a catalog title the route built into its base name and the origin
+     * provider label: `Qwen4-35B-A3B (litellm-responses)` → { name:
+     * "Qwen4-35B-A3B", origin: "litellm-responses" }. The suffix is the only
+     * channel a catalog entry carries (the host's catalog projection drops
+     * every field the adapter did not declare), so the label slot parses it
+     * back to render the origin as its own tag. A name without the suffix —
+     * or an empty label — comes back untouched.
+     */
+    function splitOriginLabel(name) {
+      if (typeof name !== "string") return { name: String(name ?? ""), origin: undefined };
+      const match = /^(.*) \(([^()]*)\)$/.exec(name);
+      if (match === null || match[2].length === 0) return { name, origin: undefined };
+      return { name: match[1], origin: match[2] };
+    }
+
+    /** One read-only capsule; the host's Tag when present, a styled span otherwise. */
+    function PickerTag({ tone, children }) {
+      if (Tag !== undefined) return h(Tag, { tone }, children);
+      return h("span", { className: "dwv-picker-tag", "data-tone": tone }, children);
+    }
+
+    /**
+     * The picker's model label, registered into `conversation.input.model.label`.
+     *
+     * A model the video route adopted keeps its origin provider as a ` (label)`
+     * suffix on the catalog name (the only field the catalog carries). This
+     * slot turns that suffix back into a tag: `Qwen4-35B-A3B [litellm-responses]
+     * [video]`. The origin tag is the platform-gray `neutral` tone; the video
+     * tag is the host's `info` tone — identical geometry, different color.
+     *
+     * Every other model renders exactly like the host's own fallback (badge
+     * before the name on the trigger, after it in menus), because a registered
+     * single slot replaces that fallback for everyone.
+     */
+    function ModelLabel({ provider, model, placement }) {
+      const onTrigger = placement === "trigger";
+      const videoGroup = provider?.id === videoProviderId;
+      const parts = videoGroup ? splitOriginLabel(model.name) : { name: model.name, origin: undefined };
+      const badge = model.badge;
+      const badgeNode = badge === undefined
+        ? null
+        : h(PickerTag, { tone: badge.tone ?? "info" }, String(badge.text ?? ""));
+      const originNode = parts.origin === undefined
+        ? null
+        : h(PickerTag, { tone: "neutral" }, parts.origin);
+      const nameNode = h("span", { className: "dwv-picker-name-text" }, parts.name);
+      const tags = [];
+      if (badgeNode !== null) tags.push(badgeNode);
+      if (originNode !== null) tags.push(originNode);
+      // Interleave spaces between the tags (the host renders them with gaps
+      // too; the flat text needs the separators) and mirror the host's own
+      // placement: the video badge precedes the name on the trigger, follows
+      // it in menus, and the origin tag sits beside the video tag.
+      const spacedTags = [];
+      for (const tag of tags) {
+        if (spacedTags.length > 0) spacedTags.push(" ");
+        spacedTags.push(tag);
+      }
+      const children = onTrigger
+        ? [...spacedTags, " ", nameNode]
+        : (spacedTags.length === 0 ? [nameNode] : [nameNode, " ", ...spacedTags]);
+      return h("span", { className: "dwv-picker-name" }, ...children);
+    }
+
     // Stable indirection: the speech Remote becomes available after the page
     // mounts (voice input is an optional deployment), so the page subscribes
     // to this slot once and the slot forwards whatever store exists.
@@ -476,6 +554,21 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       installStyles();
+      // The picker label needs the provider id this route registers under so it
+      // recognizes its own group; read it from the saved plugin config. A
+      // snapshot failure leaves the default, which matches the adapter's own.
+      try {
+        const settingsForm = ctx.configForms.get(ENTRY_ID);
+        const settingsSnap = settingsForm.getSnapshot();
+        const configuredProvider = settingsSnap?.value?.video?.provider;
+        if (typeof configuredProvider === "string" && configuredProvider.length > 0) {
+          videoProviderId = configuredProvider;
+        }
+        settingsForm.subscribe(() => {
+          const next = settingsForm.getSnapshot()?.value?.video?.provider;
+          if (typeof next === "string" && next.length > 0) videoProviderId = next;
+        });
+      } catch (_configUnavailable) { /* the default provider id stands */ }
       // The speech Remote belongs to the voice-input deployment; its absence
       // must not stop the page (the video section still works).
       ctx.inject(["remote", "remote.speech"], (scope) => {
@@ -495,6 +588,13 @@ window.__ModuleLoader__.load({
         name: "settings.section", id: SECTION_ID, order: 60,
         label: () => "Video Input",
       }, SettingsPage));
+      // The picker's model label: the origin provider becomes its own tag
+      // beside the video tag for models this route adopted. The slot belongs
+      // to the model-selection entry, which may mount after this plugin, so
+      // the registration waits for the declaration like any slot inject.
+      ctx.slots.inject("conversation.input.model.label", () => ctx.slots.register({
+        name: "conversation.input.model.label",
+      }, ModelLabel));
     }
 
     module.exports.inject = ["slots", "configForms"];

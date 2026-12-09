@@ -1,6 +1,6 @@
 {
   "name": "dsh-video-input",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "type": "module",
   "main": "index.js",
   "exports": {

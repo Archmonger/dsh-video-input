@@ -231,3 +231,110 @@ test("an unlabeled origin inherits nothing even when a resolver is mounted", asy
   assert.equal(calls, 0, "no provider label -> no upstream to ask");
   assert.deepEqual(models[0].inputModalities, ["text", "image"]);
 });
+// --- thinking levels and origin labels -------------------------------------
+
+test("a labeled origin's name splits into base name and origin", async () => {
+  const { splitOriginLabel } = await import("../video-adapter.js");
+  const a = splitOriginLabel("Qwen4-35B-A3B (litellm-responses)");
+  assert.deepEqual(a, { name: "Qwen4-35B-A3B", origin: "litellm-responses" });
+  // A name without the suffix, or with an empty label, stays whole.
+  assert.deepEqual(splitOriginLabel("DeepSeek-V4.1-Flash"), { name: "DeepSeek-V4.1-Flash", origin: undefined });
+  // A real adopted name keeps its own parentheses: the regex takes the last group.
+  assert.deepEqual(splitOriginLabel("Weird (Model) (local-basalt)"), { name: "Weird (Model)", origin: "local-basalt" });
+});
+
+test("a model inherits the upstream profile's reasoning metadata", async (t) => {
+  const reasoning = {
+    efforts: [
+      { id: "low", name: "Low", description: "short thinking" },
+      { id: "high", name: "High" },
+    ],
+    defaultEffort: "high",
+  };
+  const backend = await listen((req, res) => {
+    if (req.url.endsWith("/models")) {
+      return json(res, { data: [{ id: "Qwen4-35B-A3B", architecture: { input_modalities: ["video", "text"] } }] });
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => close(backend.server));
+
+  const asked = [];
+  const adapter = adapterFor(
+    [{ provider: "litellm-responses", baseURL: backend.baseURL, models: ["Qwen4-35B-A3B"] }],
+    {},
+    {
+      resolveUpstreamModel: async (provider, model) => {
+        asked.push(`${provider}:${model}`);
+        return {
+          provider, id: model, name: model, inputModalities: ["video", "text"],
+          reasoning, defaultMaxTokens: 1000,
+        };
+      },
+    },
+  );
+  const resolved = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B");
+  assert.deepEqual(asked, ["litellm-responses:Qwen4-35B-A3B"]);
+  assert.deepEqual(resolved.reasoning, reasoning, "the upstream profile's thinking levels flow through");
+  assert.equal(resolved.defaultMaxTokens, 1000);
+  assert.deepEqual(resolved.badge, { text: "video", tone: "info" });
+});
+
+test("a model whose upstream declares no reasoning offers no thinking levels", async (t) => {
+  const backend = await listen((req, res) => {
+    if (req.url.endsWith("/models")) {
+      return json(res, { data: [{ id: "plain-model", architecture: { input_modalities: ["text"] } }] });
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => close(backend.server));
+
+  const adapter = adapterFor(
+    [{ provider: "litellm-responses", baseURL: backend.baseURL, models: ["plain-model"] }],
+    {},
+    {
+      resolveUpstreamModel: async (provider, model) => ({
+        provider, id: model, name: model, inputModalities: ["text"],
+      }),
+    },
+  );
+  const resolved = await adapter.resolveModel("video-compatible", "plain-model");
+  assert.equal(resolved.reasoning, undefined);
+  // No configured route-wide cap: the adapter's built-in default stands.
+  assert.equal(resolved.defaultMaxTokens, 8192);
+});
+
+test("malformed upstream reasoning is dropped, not propagated", async () => {
+  const { upstreamReasoning } = await import("../video-adapter.js");
+  // Empty effort list → nothing to offer.
+  assert.equal(upstreamReasoning({ reasoning: { efforts: [] } }), undefined);
+  // Duplicate ids collapse to the first; the default must name a listed id.
+  assert.deepEqual(upstreamReasoning({
+    reasoning: { efforts: [{ id: "low", name: "Low" }, { id: "low", name: "Low again" }], defaultEffort: "low" },
+  }), { efforts: [{ id: "low", name: "Low" }], defaultEffort: "low" });
+  // Unknown default is dropped; the effort list survives without one.
+  assert.deepEqual(upstreamReasoning({
+    reasoning: { efforts: [{ id: "high", name: "High" }], defaultEffort: "ultra" },
+  }), { efforts: [{ id: "high", name: "High" }] });
+  // A missing effort name falls back to the id.
+  assert.deepEqual(upstreamReasoning({
+    reasoning: { efforts: [{ id: "medium" }] },
+  }), { efforts: [{ id: "medium", name: "medium" }] });
+  // No reasoning at all, or a non-object, yields undefined.
+  assert.equal(upstreamReasoning({}), undefined);
+  assert.equal(upstreamReasoning(undefined), undefined);
+  assert.equal(upstreamReasoning({ reasoning: "high" }), undefined);
+});
+
+test("a requested effort reaches the wire as reasoning_effort", async () => {
+  const { serializeRequest } = await import("../video-adapter.js");
+  const deps = { getAttachments: () => undefined, config: {} };
+  const base = { model: "m", messages: [], stream: true, stream_options: { include_usage: true } };
+  const withEffort = await serializeRequest({ ...base, reasoningEffort: "high" }, deps);
+  assert.equal(withEffort.reasoning_effort, "high");
+  // "off" and an absent effort send nothing, like the host's own path.
+  const off = await serializeRequest({ ...base, reasoningEffort: "off" }, deps);
+  assert.equal(off.reasoning_effort, undefined);
+  const plain = await serializeRequest(base, deps);
+  assert.equal(plain.reasoning_effort, undefined);
+});
