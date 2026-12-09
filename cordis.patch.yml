@@ -40,8 +40,13 @@
 #   every OpenAI-compatible provider the user configured in DSH (their baseURL
 #   and API-key reference are read from the provider profiles, and the key is
 #   resolved through the credential store). Each model title is suffixed with
-#   the provider it came from, e.g. "Qwen4-35B-A3B (local-basalt)". Two optional
-#   overrides remain:
+#   the provider it came from, e.g. "Qwen4-35B-A3B (local-basalt)"; the picker
+#   renders that suffix as its own tag beside the video tag, e.g.
+#   "Qwen4-35B-A3B [litellm-responses] [video]" — the origin tag is gray, the
+#   video tag blue. Adopted models also inherit the upstream profile's
+#   thinking levels (reasoning efforts), so a video-picked model offers the
+#   same thinking levels its origin provider does. Two optional overrides
+#   remain:
 #   baseURL          a single endpoint to use instead of auto-detection
 #                    (default when nothing is detected: http://127.0.0.1:8080/v1)
 #   origin           label for that single endpoint, shown as `Name [origin]`

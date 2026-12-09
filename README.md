@@ -33,6 +33,11 @@ A backend cannot read this machine's files — OpenAI-compatible servers accept 
 
 The provider id must not collide with a route `llm-pi-ai` already owns; the plugin registers `video-compatible` ("Video Compatible Models") by default, which then shows up in the model picker.
 
+Two conveniences ride along with that route:
+
+- **Thinking levels are inherited.** Each model's profile (context window, output cap, modalities) is resolved from its origin provider, and so is the origin's *reasoning* metadata — the list of thinking levels (efforts) the provider declares. A model picked through **Video Compatible Models** therefore offers the same thinking levels in the picker as it does on its origin provider, and the chosen level reaches the backend as `reasoning_effort`. A model whose upstream declares no reasoning offers none here, exactly as there.
+- **The origin provider shows as a tag.** Every adopted model title is suffixed with the provider it came from, e.g. `Qwen4-35B-A3B (local-basalt)`; in the picker that suffix is rendered as its own tag beside the video tag — `Qwen4-35B-A3B [litellm-responses] [video]` — with the origin tag in gray and the video tag in blue. The tag is display-only: the suffix stays part of the catalog name, and sending to a model is unaffected by how it is labeled.
+
 ## Requirements
 
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).

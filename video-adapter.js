@@ -140,6 +140,20 @@ function originSuffix(origin) {
 }
 
 /**
+ * Split the catalog title the route builds back into its parts: the base name
+ * and the origin provider label, or the name unchanged when it carries no
+ * suffix. The suffix is the only channel a catalog entry has — the picker's
+ * catalog projection drops every field the adapter did not declare — so the
+ * client label slot parses it back to render the origin as its own tag.
+ */
+export function splitOriginLabel(name) {
+  if (typeof name !== "string") return { name: String(name ?? ""), origin: undefined };
+  const match = /^(.*) \(([^()]*)\)$/s.exec(name);
+  if (match === null || match[2].length === 0) return { name, origin: undefined };
+  return { name: match[1], origin: match[2] };
+}
+
+/**
  * Turn one backend model into a catalog entry for this route. Ids stay unique
  * across origins (the harness rejects duplicates) while `upstreamId` keeps the
  * name the backend itself answers to.
@@ -273,7 +287,10 @@ function modelEntry(provider, raw, fallback = BASE_INPUT_MODALITIES) {
  * thing the endpoint keeps a vote on is `video` — a backend that declares it
  * (or a row set up to force it) still carries video on top of whatever the
  * config lists, because that declaration is what makes native video work.
- * The badge follows the merged list.
+ * The badge follows the merged list. The upstream profile is also the sole
+ * authority on thinking levels: the reasoning metadata it declares for the
+ * model (its effort list and default) is inherited whole, so a model picked
+ * through this route offers the same thinking levels its origin provider does.
  * @param base - the entry built from the backend's /v1/models report.
  * @param upstream - the resolved upstream model info, or undefined.
  * @returns the merged entry, or `base` unchanged when upstream adds nothing.
@@ -301,7 +318,51 @@ export function inheritUpstream(base, upstream) {
     out.defaultMaxTokens = maxTokens;
     changed = true;
   }
+  // Thinking levels: inherit the upstream profile's reasoning metadata whole.
+  // The host only offers an effort the resolved model declares, and rejects an
+  // unsupported explicit effort before the call, so carrying the upstream list
+  // (and its default) is what makes a video-picked model accept the same
+  // thinking levels its origin provider does. An upstream without reasoning
+  // (a model that declares none) leaves the entry without one — no effort is
+  // invented for it.
+  const reasoning = upstreamReasoning(upstream);
+  if (reasoning !== undefined) {
+    out.reasoning = reasoning;
+    changed = true;
+  }
   return changed ? out : base;
+}
+
+/**
+ * Normalize one upstream profile's reasoning metadata into the shape the
+ * harness validates: a non-empty effort list of unique ids with names, and a
+ * default that names one of them. Anything malformed (an empty list, a
+ * duplicate id, an unknown default) is dropped rather than propagated — the
+ * route then simply offers no thinking levels for that model, the same as an
+ * upstream that declares none, instead of failing the whole catalog.
+ */
+export function upstreamReasoning(upstream) {
+  const source = upstream?.reasoning;
+  if (source === undefined || source === null || typeof source !== "object") return undefined;
+  const efforts = Array.isArray(source.efforts) ? source.efforts : [];
+  const normalized = [];
+  const seen = new Set();
+  for (const effort of efforts) {
+    if (effort === undefined || effort === null || typeof effort !== "object") continue;
+    const id = typeof effort.id === "string" ? effort.id : "";
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof effort.name === "string" && effort.name.length > 0 ? effort.name : id;
+    const description = typeof effort.description === "string" && effort.description.length > 0
+      ? effort.description
+      : undefined;
+    normalized.push({ id, name, ...(description === undefined ? {} : { description }) });
+  }
+  if (normalized.length === 0) return undefined;
+  const defaultEffort = typeof source.defaultEffort === "string" && seen.has(source.defaultEffort)
+    ? source.defaultEffort
+    : undefined;
+  return { efforts: normalized, ...(defaultEffort === undefined ? {} : { defaultEffort }) };
 }
 
 /** Resolve a durable image attachment into a data URL the backend can read. */
@@ -490,11 +551,21 @@ async function serializeRequest(options, deps) {
       }))
     : undefined;
 
+  // The harness validated the effort against the route's inherited reasoning
+  // metadata before dispatch (an unsupported one throws before this runs), so
+  // forward it as OpenAI-style `reasoning_effort` — the wire form the upstream
+  // OpenAI-compatible servers (litellm included) expect. "off" and an absent
+  // effort send nothing, exactly like the host's own openai-completions path.
+  const reasoningEffort = typeof options.reasoningEffort === "string" && options.reasoningEffort.length > 0 && options.reasoningEffort !== "off"
+    ? options.reasoningEffort
+    : undefined;
+
   return {
     model: options.model,
     messages,
     stream: true,
     stream_options: { include_usage: true },
+    ...reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort },
     ...tools === undefined ? {} : { tools },
     ...options.temperature === undefined ? {} : { temperature: options.temperature },
     ...options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens },
@@ -763,6 +834,10 @@ export function createVideoAdapter(deps) {
         name: base.name ?? model,
         inputModalities: base.inputModalities,
         ...isVideo ? { badge: { text: "video", tone: "info" } } : {},
+        // The reasoning the upstream profile declares (effort list + default),
+        // so the picker offers this route the same thinking levels its origin
+        // provider does. Absent when the upstream declares none.
+        ...base.reasoning === undefined ? {} : { reasoning: base.reasoning },
         ...base.context === undefined ? {} : { context: base.context },
         // The upstream provider's per-model cap when one was inherited; the
         // route-wide `video.maxTokens` otherwise.
