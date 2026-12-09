@@ -884,4 +884,12 @@ export function apply(ctx, config = {}) {
   }
 }
 
-apply.inject = ["tools"];
+// cordis resolves a plugin's injection requirements from the module namespace's
+// `inject` export (Inject.resolve(plugin.inject) in the registry). A property set
+// on `apply` is NOT read, so the fiber came up with an empty inject map and every
+// `ctx.tools` access threw "cannot get property 'tools' without inject" — which
+// guarded() swallowed, so watch_video never registered. Declare it as a named
+// export (the shape working plugins such as dsh-mnemon use) and mirror it onto
+// `apply` for anything that reads it there.
+export const inject = ["tools"];
+apply.inject = inject;
