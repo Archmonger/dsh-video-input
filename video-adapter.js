@@ -627,6 +627,10 @@ export function createVideoAdapter(deps) {
     #catalog = undefined;
     #catalogAt = 0;
     #failures = new Map();
+    // Last catalog each endpoint actually advertised, keyed by trimmed base
+    // URL. A provider that goes down keeps serving these models from the
+    // picker instead of vanishing with its unreachable group.
+    #lastGood = new Map();
     #byId = new Map();
     #raw = [];
     #forcedSignature = "";
@@ -711,24 +715,37 @@ export function createVideoAdapter(deps) {
       // leaves the ticks stored but stops them from making a model video-capable.
       const active = forced.allowed ? forced.set : new Set();
       const now = Date.now();
+      const endpoints = new Set(origins.map((origin) => trimBase(origin.baseURL)));
+      // Forget snapshots for endpoints this configuration no longer routes to.
+      for (const endpoint of this.#lastGood.keys()) {
+        if (!endpoints.has(endpoint)) this.#lastGood.delete(endpoint);
+      }
       const results = await Promise.all(origins.map(async (origin) => {
         const endpoint = trimBase(origin.baseURL);
+        const lastGood = this.#lastGood.get(endpoint);
         const remembered = this.#failures.get(endpoint);
         if (remembered !== undefined && now - remembered.at < FAILURE_TTL_MS) {
           failures.push({ origin, error: remembered.error });
-          return undefined;
+          // Still inside the backoff window: serve the last catalog this
+          // endpoint advertised rather than dropping the origin's models.
+          return lastGood === undefined ? undefined : { origin, models: lastGood };
         }
         try {
           const models = await this.#fetchOriginCatalog(origin, signal);
           this.#failures.delete(endpoint);
+          this.#lastGood.set(endpoint, models);
           return { origin, models };
         } catch (error) {
           this.#failures.set(endpoint, { at: Date.now(), error });
           failures.push({ origin, error });
-          return undefined;
+          // An unreachable provider keeps its last known models, so the group
+          // does not lose them (and their video compatibility) during an
+          // outage. Only an endpoint that never answered is dropped.
+          return lastGood === undefined ? undefined : { origin, models: lastGood };
         }
       }));
       this.#raw = results.filter((result) => result !== undefined);
+      const answered = this.#raw.length;
       for (const result of results) {
         if (result === undefined) continue;
         for (const base of result.models) {
@@ -741,7 +758,9 @@ export function createVideoAdapter(deps) {
           byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
         }
       }
-      if (entries.length === 0 && failures.length === origins.length) {
+      // Throw only when no origin could be read at all — not when every
+      // endpoint failed but a retained snapshot still answered for it.
+      if (entries.length === 0 && answered === 0) {
         const first = failures[0]?.error;
         if (first instanceof LlmError) throw first;
         throw new LlmError(
