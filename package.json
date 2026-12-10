@@ -1,6 +1,6 @@
 {
   "name": "dsh-video-input",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -10,7 +10,7 @@
     "./package.json": "./package.json"
   },
   "license": "MIT",
-  "description": "watch_video: let DSH agents actually watch video from local files or http(s) URLs \u2014 native video parts when the route supports them, otherwise evenly sampled frames as real image blocks, plus optional local SenseVoice transcription.",
+  "description": "watch_video: let DSH agents actually watch video from local files or http(s) URLs — native video parts when the route supports them, otherwise evenly sampled frames as real image blocks, plus optional local SenseVoice transcription.",
   "keywords": [
     "dsh",
     "dsh-plugin",
