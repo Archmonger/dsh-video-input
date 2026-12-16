@@ -635,7 +635,19 @@ export function installCatalogHiding(ctx, getAdapter, config, providerId) {
   });
 }
 
-function registerModelsRoute(ctx, getAdapter) {
+/** True when the request carries the settings page's Refresh flag. */
+function wantsRescan(request) {
+  const url = typeof request?.url === "string" ? request.url : "";
+  const query = url.includes("?") ? url.slice(url.indexOf("?") + 1) : "";
+  if (query === "") return false;
+  try {
+    return new URLSearchParams(query).get("refresh") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function registerModelsRoute(ctx, getAdapter, getRescan) {
   if (typeof ctx.inject !== "function") return;
   try {
     ctx.inject(["connection", "webServer"], (c) => {
@@ -644,13 +656,34 @@ function registerModelsRoute(ctx, getAdapter) {
           path: MODELS_PATH,
           methods: ["GET"],
           requestBody: "buffered",
-          fetch: async () => {
+          fetch: async (request) => {
             const adapter = getAdapter();
             if (!adapter || typeof adapter.describeOrigins !== "function") {
               return Response.json(
                 { ok: false, error: "the Video Compatible Models provider is not active" },
                 { status: 503, headers: { "cache-control": "no-store" } },
               );
+            }
+            // The settings page's Refresh button asks for a rescan: re-read
+            // the DSH settings store, let the adapter adopt the fresh origin
+            // list, and answer with the model lists that scan produced.
+            // Without the flag the cached catalog is served, so ordinary page
+            // loads stay cheap. An explicit `origins`/`baseURL` config leaves
+            // getRescan undefined — a rescan must not override the user's own
+            // list.
+            const rescan = typeof getRescan === "function" ? getRescan() : undefined;
+            if (typeof rescan === "function" && wantsRescan(request)) {
+              try {
+                const outcome = rescan();
+                const changes = [];
+                if (outcome !== null && typeof outcome === "object") {
+                  if (Array.isArray(outcome.added) && outcome.added.length > 0) changes.push(`added ${outcome.added.join(", ")}`);
+                  if (Array.isArray(outcome.removed) && outcome.removed.length > 0) changes.push(`removed ${outcome.removed.join(", ")}`);
+                }
+                console.log(`[video-input] settings-store rescan: ${changes.length > 0 ? changes.join("; ") : "no endpoint changes"}`);
+              } catch (error) {
+                console.warn(`[video-input] settings-store rescan failed: ${String(error?.message ?? error)}`);
+              }
             }
             try {
               return Response.json(
@@ -777,6 +810,9 @@ export function apply(ctx, config = {}) {
   const wantVideoProvider = videoCfg.enabled !== false && LlmAdapter !== null && LlmError !== null;
   const services = wantVideoProvider ? ["attachments", "llm"] : ["attachments"];
   let videoAdapter;
+  // Set inside the injected scope below: the settings page's Refresh thunk,
+  // defined only while origins come from detection (see registerModelsRoute).
+  let rescanOrigins;
 
   const toolDescription =
     "Watch a video with your own eyes. Pass a local file path or an http(s) URL. When the active model route declares `video` input and the plugin's Video Compatible Models provider is carrying the request, the whole video is sent to you as a native video part (fps/max_frames control sampling) — no frame extraction; audio is transcribed locally with SenseVoice (the backend samples video frames only and cannot hear the audio track, so the transcript is how spoken content reaches the model). On every other route the tool extracts evenly spaced frames (or explicit timestamps via `at`, or `interval_seconds` spacing) and returns them as images you see directly, and transcribes audio with the local on-device SenseVoice engine. Use this instead of reading a video as isolated screenshots from another tool — it is the intended way to view video content. max_frames default 16 in frames mode (cap 32) and unset in video mode (the backend samples duration×fps itself, cap 128); fps default 1 in frames mode, 2 in video mode; frame_width default 1024.";
@@ -800,6 +836,15 @@ export function apply(ctx, config = {}) {
               adapterConfig = { ...videoCfg, origins: detected };
               originSource = "detected providers";
             }
+            // The settings page's Refresh button re-reads the DSH settings
+            // store at runtime. Only meaningful while origins come from
+            // detection; an explicit list is the user's own configuration.
+            rescanOrigins = () => {
+              const fresh = detectOrigins(ctx);
+              const current = videoAdapter;
+              if (!current || typeof current.adoptDetectedOrigins !== "function") return null;
+              return current.adoptDetectedOrigins(fresh);
+            };
           }
           const providerId = videoCfg.provider ?? "video-compatible";
           const adapter = createVideoAdapter({
@@ -826,7 +871,7 @@ export function apply(ctx, config = {}) {
           const originCount = Array.isArray(adapterConfig.origins) && adapterConfig.origins.length > 0 ? adapterConfig.origins.length : 1;
           console.log(`[video-input] registered LLM provider "${providerId}" (${videoCfg.providerName ?? "Video Compatible Models"}) across ${originCount} origin${originCount === 1 ? "" : "s"} (${originSource})`);
         });
-        registerModelsRoute(ctx, () => videoAdapter);
+        registerModelsRoute(ctx, () => videoAdapter, () => rescanOrigins);
       }
       // Register on the outer ctx (which has `tools` from apply.inject), not on
       // ictx — ictx is a child fiber with only ["attachments","llm"] injected,

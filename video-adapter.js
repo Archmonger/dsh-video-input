@@ -590,7 +590,9 @@ export function createVideoAdapter(deps) {
   const config = deps.config ?? {};
   const providerId = config.providerId ?? "video-compatible";
   const providerName = config.providerName ?? "Video Compatible Models";
-  const origins = resolveOrigins(config);
+  // Mutable: the settings page's Refresh button adopts a freshly detected
+  // origin list at runtime (see adoptDetectedOrigins below).
+  let origins = resolveOrigins(config);
   const defaultApiKeyEnv = config.apiKeyEnv ?? "VIDEO_PROVIDER_API_KEY";
   const maxTokensDefault = number(config.maxTokens) ?? 8192;
 
@@ -772,6 +774,32 @@ export function createVideoAdapter(deps) {
       this.#byId = byId;
       this.#catalogAt = Date.now();
       return entries;
+    }
+
+    /**
+     * Adopt a freshly detected origin list — the settings page's Refresh
+     * button re-reads the DSH settings store — and drop the caches that
+     * could keep the old list alive: the catalog TTL window and the failure
+     * backoff, so every origin is probed again immediately. Endpoints that
+     * left the list lose their retained snapshots on the next catalog pass.
+     * @param rows - raw detected origin rows, normalized like config origins.
+     * @returns {{ added: string[], removed: string[] }} endpoint labels that
+     *   appeared or disappeared, for the rescan's log line.
+     */
+    adoptDetectedOrigins(rows) {
+      const next = (Array.isArray(rows) ? rows : [])
+        .filter((row) => row !== null && typeof row === "object")
+        .map((row) => normalizeOrigin(row, config));
+      const label = (origin) => (origin.provider === undefined ? origin.baseURL : `${origin.provider} (${origin.baseURL})`);
+      const before = new Map(origins.map((origin) => [trimBase(origin.baseURL), origin]));
+      origins = next;
+      this.#catalog = undefined;
+      this.#failures.clear();
+      const after = new Set(next.map((origin) => trimBase(origin.baseURL)));
+      return {
+        added: next.filter((origin) => !before.has(trimBase(origin.baseURL))).map(label),
+        removed: [...before.values()].filter((origin) => !after.has(trimBase(origin.baseURL))).map(label),
+      };
     }
 
     /**

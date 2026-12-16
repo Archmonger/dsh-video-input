@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
 .dwv-badge { padding: 1px 6px; border-radius: 999px; font-size: 11px; background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-secondary); }
 .dwv-toggle { flex: 0 0 auto; padding-top: 2px; }
 .dwv-models { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.dwv-models-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dwv-origin { display: flex; flex-direction: column; gap: 6px; }
 .dwv-origin-title { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .dwv-model { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer; }
@@ -104,22 +105,29 @@ window.__ModuleLoader__.load({
      * The raw model lists each configured origin advertises, read from the
      * plugin's own route. Refetched when the settings revision changes, so a
      * just-ticked model shows up as forced without a page reload.
+     * `refresh` re-runs the same read with the route's rescan flag, which
+     * makes the Host re-read the DSH settings store for newly configured
+     * providers.
      */
     function useOriginModels(revision) {
       const [state, setState] = React.useState({ status: "loading", origins: [], allowed: false, error: null });
-      React.useEffect(() => {
-        let cancelled = false;
-        const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+      const generation = React.useRef(0);
+      const controller = React.useRef(undefined);
+      const load = React.useCallback((refresh) => {
+        const ticket = ++generation.current;
+        if (controller.current !== undefined) controller.current.abort();
+        const aborter = typeof AbortController === "function" ? new AbortController() : undefined;
+        controller.current = aborter;
         setState((previous) => ({ ...previous, status: "loading" }));
-        fetch("api/video-input/models", {
+        fetch(refresh ? "api/video-input/models?refresh=1" : "api/video-input/models", {
           method: "GET",
           headers: { accept: "application/json" },
           credentials: "same-origin",
-          signal: controller === undefined ? undefined : controller.signal,
+          signal: aborter === undefined ? undefined : aborter.signal,
         })
           .then(async (response) => {
             const body = await response.json().catch(() => null);
-            if (cancelled) return;
+            if (ticket !== generation.current) return;
             if (!response.ok || body?.ok !== true) {
               setState({ status: "error", origins: [], allowed: false, error: body?.error ?? `HTTP ${response.status}` });
               return;
@@ -132,7 +140,7 @@ window.__ModuleLoader__.load({
             });
           })
           .catch((failure) => {
-            if (cancelled) return;
+            if (ticket !== generation.current) return;
             setState({
               status: "error",
               origins: [],
@@ -140,12 +148,15 @@ window.__ModuleLoader__.load({
               error: failure instanceof Error ? failure.message : String(failure),
             });
           });
+      }, []);
+      React.useEffect(() => {
+        load(false);
         return () => {
-          cancelled = true;
-          if (controller !== undefined) controller.abort();
+          generation.current += 1;
+          if (controller.current !== undefined) controller.current.abort();
         };
-      }, [revision]);
-      return state;
+      }, [revision, load]);
+      return { ...state, refresh: React.useCallback(() => { load(true); }, [load]) };
     }
 
     /** One Host readiness mirror over the speech Remote, shared by every render of the page. */
@@ -334,11 +345,20 @@ window.__ModuleLoader__.load({
             h("div", { className: "dwv-toggle" }, switchControl(hideOnOrigin, toggleHideOnOrigin, "Hide video-compatible models on their origin provider", !ready || busy)),
           ),
           h("div", { className: "dwv-models", role: "group", "aria-labelledby": "dwv-models-title" },
-            h("span", { className: "dwv-label", id: "dwv-models-title" }, "Models"),
+            h("div", { className: "dwv-models-head" },
+              h("span", { className: "dwv-label", id: "dwv-models-title" }, "Models"),
+              h(Button === undefined ? "button" : Button, {
+                variant: "outline", size: "sm",
+                disabled: models.status === "loading",
+                onClick: models.refresh,
+              }, "Refresh"),
+            ),
             h("span", { className: "dwv-desc" },
               "One toggle per model the configured origins advertise. Models whose backend already declares video " +
               "are marked automatic and need no tick. Ticking another model treats it as video-capable so it " +
-              "appears in Video Compatible Models; that is only possible while “Allow forcing video mode” is on."),
+              "appears in Video Compatible Models; that is only possible while “Allow forcing video mode” is on. " +
+              "Refresh re-reads the DSH settings store, so a provider configured after the Host started shows " +
+              "up here without a restart."),
             models.status === "loading"
               ? h("p", { className: "dwv-note" }, "Reading the models each origin advertises…")
               : models.status === "error"
