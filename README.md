@@ -172,7 +172,11 @@ page from the plugin's row in **Plugins**:
   the live form of `video.forceModels`; models whose backend already declares
   `video` are marked *auto* and need no tick. The list is read from the plugin's own
   `/api/video-input/models` route, because the Host's model catalog only shows
-  the already-filtered models of other adapters.
+  the already-filtered models of other adapters. **Refresh** in the region
+  header re-reads the DSH settings store, so a provider configured (or removed)
+  after the Host started appears (or disappears) without a restart — but only
+  while the endpoints are auto-detected; a `video.baseURL`/`video.origins`
+  pin in the patch wins over any rescan.
 - **Video input → Hide video-compatible models on their origin provider** —
   on by default. A model that **Video Compatible Models** lists is removed from
   the group of the provider it was fetched from, so the picker shows it once. A
