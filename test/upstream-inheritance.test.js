@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { createVideoAdapter, inheritUpstream, modelEntry } from "../video-adapter.js";
+import { createVideoAdapter, inheritUpstream, modelEntry, serializeRequest } from "../video-adapter.js";
 
 class StubAdapter {}
 
@@ -327,7 +327,6 @@ test("malformed upstream reasoning is dropped, not propagated", async () => {
 });
 
 test("a requested effort reaches the wire as reasoning_effort", async () => {
-  const { serializeRequest } = await import("../video-adapter.js");
   const deps = { getAttachments: () => undefined, config: {} };
   const base = { model: "m", messages: [], stream: true, stream_options: { include_usage: true } };
   const withEffort = await serializeRequest({ ...base, reasoningEffort: "high" }, deps);
@@ -337,4 +336,50 @@ test("a requested effort reaches the wire as reasoning_effort", async () => {
   assert.equal(off.reasoning_effort, undefined);
   const plain = await serializeRequest(base, deps);
   assert.equal(plain.reasoning_effort, undefined);
+});
+
+test("legacy reasoning replays text while structured metadata remains authoritative", async () => {
+  const assistant = (content, replayState) => ({ role: "assistant", content, source: { replayState } });
+  const call = { type: "tool-call", id: "call_1", name: "read", arguments: "{}" };
+  const legacy = await serializeRequest({ reasoningCapable: true, messages: [assistant([
+    { type: "reasoning", text: "legacy thought" }, call,
+  ])] }, {});
+  assert.equal(legacy.messages[0].reasoning_content, "legacy thought");
+  const toolOnly = await serializeRequest({ reasoningCapable: true, messages: [assistant([call])] }, {});
+  assert.equal(toolOnly.messages[0].reasoning_content, "");
+  assert.equal(toolOnly.messages[0].content, null);
+  const plain = await serializeRequest({ messages: [assistant([call])] }, {});
+  assert.equal("reasoning_content" in plain.messages[0], false);
+  const interrupted = await serializeRequest({ reasoningCapable: true, messages: [assistant([
+    { type: "reasoning", text: "incomplete thought" },
+  ])] }, {});
+  assert.deepEqual(interrupted.messages, []);
+  const details = [{ type: "reasoning.encrypted", id: "rs_1", data: "encrypted" }];
+  const signed = await serializeRequest({ reasoningCapable: true, messages: [assistant([
+    { type: "reasoning", text: "visible thought" }, call,
+  ], { blocks: [{ type: "reasoning", thinkingSignature: JSON.stringify(details) }, { type: "tool-call" }] })] }, {});
+  assert.deepEqual(signed.messages[0].reasoning_details, details);
+  assert.equal(signed.messages[0].reasoning_content, "");
+  assert.equal(signed.messages[0].reasoning, undefined);
+  assert.equal(signed.messages[0].tool_calls[0].id, "call_1");
+});
+
+test("replay signatures align with full content positions, including opaque text", async () => {
+  const call = { type: "tool-call", id: "call_1", name: "read", arguments: "{}" };
+  const message = (signature) => ({
+    role: "assistant",
+    content: [{ type: "text", text: "answer" }, { type: "reasoning", text: "think-A" }, call],
+    source: { replayState: { blocks: [{ type: "text" }, { type: "reasoning", thinkingSignature: signature }, { type: "tool-call" }] } },
+  });
+  const plain = await serializeRequest({ reasoningCapable: true, messages: [message("reasoning")] }, {});
+  assert.equal(plain.messages[0].reasoning, "think-A");
+  assert.equal(plain.messages[0].reasoning_content, "");
+  const details = [{ type: "reasoning.encrypted", id: "rs_1", data: "encrypted" }];
+  const signed = await serializeRequest({ reasoningCapable: true, messages: [message(JSON.stringify(details))] }, {});
+  assert.deepEqual(signed.messages[0].reasoning_details, details);
+  const opaque = JSON.stringify({ field: "reasoning_text", reasoning_opaque: "opaque-token" });
+  const replayed = await serializeRequest({ reasoningCapable: true, messages: [message(opaque)] }, {});
+  assert.equal(replayed.messages[0].reasoning_text, "think-A");
+  assert.equal(replayed.messages[0].reasoning_opaque, "opaque-token");
+  assert.equal(replayed.messages[0].reasoning_content, "");
 });

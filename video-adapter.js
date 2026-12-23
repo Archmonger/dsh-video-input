@@ -39,6 +39,44 @@ import fs from "node:fs/promises";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const DEFAULT_REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"];
+
+// The managed runtime supplies pi-ai's protocol helpers; standalone callers can inject them.
+let reasoningProtocol;
+try {
+  reasoningProtocol = await import("@earendil-works/pi-ai/api/openai-completions-reasoning");
+} catch (error) {
+  if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+  reasoningProtocol = {
+    OPENAI_COMPLETIONS_REASONING_FIELDS: DEFAULT_REASONING_FIELDS,
+    decodeThinkingSignature: (signature) => signature,
+    encodeThinkingSignature: (signature) => signature,
+  };
+}
+
+
+function reasoningReplay(message, decode) {
+  const blocks = [];
+  const metadata = message.source?.replayState?.blocks;
+  const signatures = [];
+  for (const [index, block] of message.content.entries()) {
+    if (block?.type !== "reasoning") continue;
+    blocks.push(block);
+    const replay = metadata?.[index];
+    const signature = replay?.type === "reasoning" ? replay.thinkingSignature : block.thinkingSignature;
+    signatures.push(decode?.(signature));
+  }
+  const details = signatures.find((signature) => signature?.kind === "details");
+  if (details) return details;
+  const opaque = signatures.findLast((signature) => signature?.kind === "opaque");
+  if (opaque) return opaque;
+  const firstWithText = signatures[blocks.findIndex((block) => block.text.trim().length > 0)];
+  if (firstWithText?.kind === "field") return firstWithText;
+  return blocks.some((block) => block.text.trim().length > 0)
+    ? { kind: "field", field: "reasoning_content" }
+    : undefined;
+}
+
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
   const CATALOG_TTL_MS = 5000;
   // A dead origin stays remembered this long so the picker does not stall on
@@ -504,9 +542,11 @@ async function serializeRequest(options, deps) {
     }
     if (message.role === "assistant") {
       const text = [];
+      const reasoning = [];
       const calls = [];
       for (const block of message.content) {
         if (block?.type === "text") text.push(String(block.text ?? ""));
+        else if (block?.type === "reasoning") reasoning.push(String(block.text ?? ""));
         else if (block?.type === "tool-call") {
           calls.push({
             id: String(block.id ?? ""),
@@ -517,11 +557,20 @@ async function serializeRequest(options, deps) {
       }
       const body = text.join("").trim();
       if (body.length === 0 && calls.length === 0) continue;
-      messages.push({
+      const protocol = deps.reasoningProtocol ?? reasoningProtocol;
+      const replay = reasoningReplay(message, protocol.decodeThinkingSignature);
+      const assistant = {
         role: "assistant",
         content: body.length > 0 ? body : null,
         ...calls.length > 0 ? { tool_calls: calls } : {},
-      });
+      };
+      if (replay?.kind === "details") assistant.reasoning_details = replay.details;
+      else if (replay?.kind === "opaque") {
+        assistant.reasoning_opaque = replay.opaque;
+        if (replay.field !== undefined) assistant[replay.field] = reasoning.filter((text) => text.trim().length > 0).join("\n");
+      } else if (replay?.kind === "field") assistant[replay.field] = reasoning.filter((text) => text.trim().length > 0).join("\n");
+      if (options.reasoningCapable && assistant.reasoning_content === undefined) assistant.reasoning_content = "";
+      messages.push(assistant);
       continue;
     }
     // user / developer / system history messages
@@ -916,7 +965,8 @@ export function createVideoAdapter(deps) {
 
     async *#generate(options) {
       const target = await this.#originFor(options.model, options.signal);
-      const body = await serializeRequest(options, deps);
+      const model = await this.resolveModel(providerId, options.model, options.signal);
+      const body = await serializeRequest({ ...options, reasoningCapable: model.reasoning !== undefined }, deps);
       // The picker may have handed us a disambiguated catalog id; the backend
       // only knows the model name it advertised.
       body.model = target.upstreamId;
@@ -936,9 +986,13 @@ export function createVideoAdapter(deps) {
       if (response.body === null) throw new LlmError("video backend returned no response body", "EMPTY_RESPONSE");
 
       const blocks = [];
-      const byIndex = new Map();
+      const protocol = deps.reasoningProtocol ?? reasoningProtocol;
+      const fields = protocol.OPENAI_COMPLETIONS_REASONING_FIELDS ?? DEFAULT_REASONING_FIELDS;
       let textBlock;
       let reasoningBlock;
+      let reasoningDetails;
+      let reasoningOpaque;
+      let reasoningFieldName;
       let usage;
       let finish;
       const openTool = new Map();
@@ -966,13 +1020,35 @@ export function createVideoAdapter(deps) {
         if (choice === undefined) return [];
         const delta = choice.delta ?? {};
         const chunks = [];
-        if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+        const field = fields.find((name) => typeof delta[name] === "string" && delta[name].length > 0);
+        if (field !== undefined) {
+          reasoningFieldName ??= field;
           if (reasoningBlock === undefined) {
             reasoningBlock = { type: "reasoning", text: "" };
             chunks.push(openBlock(reasoningBlock));
           }
-          reasoningBlock.text += delta.reasoning_content;
-          chunks.push({ type: "reasoning-delta", index: reasoningBlock.index, text: delta.reasoning_content });
+          reasoningBlock.text += delta[field];
+          chunks.push({ type: "reasoning-delta", index: reasoningBlock.index, text: delta[field] });
+        }
+        if (typeof delta.reasoning_opaque === "string" && delta.reasoning_opaque.length > 0) {
+          if (reasoningBlock === undefined) {
+            reasoningBlock = { type: "reasoning", text: "" };
+            chunks.push(openBlock(reasoningBlock));
+          }
+          reasoningOpaque = delta.reasoning_opaque;
+        }
+        if (Array.isArray(delta.reasoning_details) && protocol.parseOpenAIReasoningDetail) {
+          for (const raw of delta.reasoning_details) {
+            const detail = protocol.parseOpenAIReasoningDetail(raw);
+            if (!detail) continue;
+            if (reasoningBlock === undefined) {
+              reasoningBlock = { type: "reasoning", text: "" };
+              chunks.push(openBlock(reasoningBlock));
+            }
+            reasoningDetails ??= [];
+            if (protocol.appendOpenAIReasoningDetail) protocol.appendOpenAIReasoningDetail(reasoningDetails, detail);
+            else reasoningDetails.push(detail);
+          }
         }
         if (typeof delta.content === "string" && delta.content.length > 0) {
           if (textBlock === undefined) {
@@ -1081,7 +1157,16 @@ export function createVideoAdapter(deps) {
         reason,
         replayState: {
           response: { kind: "openai-chat", version: 1, model: options.model },
-          blocks: blocks.map((block) => ({ type: block.type })),
+          blocks: blocks.map((block) => ({
+            type: block.type,
+            ...block.type === "reasoning" ? {
+              thinkingSignature: protocol.encodeThinkingSignature?.(
+                reasoningDetails !== undefined ? { kind: "details", details: reasoningDetails }
+                  : reasoningOpaque !== undefined ? { kind: "opaque", ...(reasoningFieldName === undefined ? {} : { field: reasoningFieldName }), opaque: reasoningOpaque }
+                    : { kind: "field", field: reasoningFieldName ?? "reasoning_content" },
+              ),
+            } : {},
+          })),
         },
       };
     }
