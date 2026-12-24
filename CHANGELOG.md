@@ -18,6 +18,19 @@
   dotted form (temporary compatibility); the colon form would not resolve on
   the 0.2.x/0.3.x ranges this plugin still supports, so the dotted form stays
   until the compatibility layer is removed upstream.
+- Fix: with several origins, catalog ids are now scoped to their origin
+  (`Qwen4-35B-A3B#local-basalt`) instead of handing the bare id to whichever
+  origin came first. A stored selection keeps its own origin when origins are
+  added, reordered via Refresh, or dropped out of the video list, and a stale
+  selection still resolves to the model and origin its id names — the picker
+  label, `resolveModel`, `acceptsVideo` and the routed request can no longer
+  disagree. Old bare ids from earlier sessions keep resolving through the
+  previous first-origin rule. The picker label slot reads the scope, so a
+  model whose own name ends in parentheses (`Auto (Prefer Smart)`) keeps it.
+- Fix: Refresh (settings-store rescan) that finds no configured provider now
+  keeps the default endpoint instead of replacing the origin list with an
+  empty one, which made every catalog read fail with
+  `video backend model catalog request failed: undefined`.
 
 ## 0.7.0
 

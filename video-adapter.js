@@ -134,38 +134,99 @@ export function resolveOrigins(config = {}) {
   return [normalizeOrigin({ provider: config.origin }, config)];
 }
 
-/** `Qwen4-35B-A3B (local-basalt)`, or the bare name when unlabeled. */
-function originSuffix(origin) {
-  return origin.provider === undefined ? "" : ` (${origin.provider})`;
+/** `Qwen4-35B-A3B (local-basalt)`, or the bare name when the label is undefined. */
+function originSuffix(label) {
+  return label === undefined ? "" : ` (${label})`;
 }
 
 /**
  * Split the catalog title the route builds back into its parts: the base name
- * and the origin provider label, or the name unchanged when it carries no
- * suffix. The suffix is the only channel a catalog entry has — the picker's
- * catalog projection drops every field the adapter did not declare — so the
- * client label slot parses it back to render the origin as its own tag.
+ * and the origin label, or the name unchanged when it carries no suffix. The
+ * suffix is the only channel a catalog entry has — the picker's catalog
+ * projection drops every field the adapter did not declare — so the client
+ * label slot parses it back to render the origin as its own tag.
+ *
+ * When `id` is origin-scoped (`Qwen4-35B-A3B#local-basalt`) the scope after
+ * the last `#` is the authority: only a matching ` (label)` suffix is
+ * stripped, so a model whose own name ends in parentheses (`Auto (Prefer
+ * Smart)`) is never split into a fake origin tag and the label cannot
+ * disagree with the origin the id routes to. A bare id keeps the legacy
+ * suffix rule.
  */
-export function splitOriginLabel(name) {
+export function splitOriginLabel(name, id) {
   if (typeof name !== "string") return { name: String(name ?? ""), origin: undefined };
+  if (typeof id === "string" && id.includes("#")) {
+    const tag = id.slice(id.lastIndexOf("#") + 1);
+    const suffix = ` (${tag})`;
+    if (tag.length > 0 && name.endsWith(suffix)) {
+      return { name: name.slice(0, name.length - suffix.length), origin: tag };
+    }
+    return { name, origin: undefined };
+  }
   const match = /^(.*) \(([^()]*)\)$/s.exec(name);
   if (match === null || match[2].length === 0) return { name, origin: undefined };
   return { name: match[1], origin: match[2] };
 }
 
 /**
- * Turn one backend model into a catalog entry for this route. Ids stay unique
- * across origins (the harness rejects duplicates) while `upstreamId` keeps the
- * name the backend itself answers to.
+ * A stable, unique tag for every origin of one build: the provider label, or
+ * the trimmed endpoint when the origin is unlabeled, with a `~2`, `~3`…
+ * suffix when two origins would share the same tag — numbered by endpoint so
+ * the tag never depends on the order the origins were listed or adopted. A
+ * `#` in the key is escaped so the tag itself can never split a scoped id.
  */
-function catalogEntry(origin, base, usedIds) {
-  let id = base.id;
-  if (usedIds.has(id)) {
-    const tagged = `${base.id}#${origin.provider ?? "origin"}`;
-    id = usedIds.has(tagged) ? `${tagged}#${usedIds.size}` : tagged;
+function originTags(origins) {
+  const groups = new Map();
+  for (const origin of origins) {
+    const key = originKey(origin).replaceAll("#", "%23");
+    const bucket = groups.get(key) ?? [];
+    bucket.push(origin);
+    groups.set(key, bucket);
   }
-  usedIds.add(id);
-  return { ...base, id, name: `${base.name}${originSuffix(origin)}`, origin, upstreamId: base.id };
+  const tags = new Map();
+  for (const [key, bucket] of groups) {
+    const ranked = [...bucket].sort((a, b) => trimBase(a.baseURL).localeCompare(trimBase(b.baseURL)));
+    ranked.forEach((origin, index) => tags.set(origin, index === 0 ? key : `${key}~${index + 1}`));
+  }
+  return tags;
+}
+
+/**
+ * Per-build identity for the origins: `tags` (unique label per origin),
+ * `labels` (the title suffix — `undefined` for a lone unlabeled endpoint) and
+ * `scopes` (the id scope — only a multi-origin list scopes ids, so a
+ * single-origin catalog keeps the plain backend ids sessions already store).
+ */
+function catalogScope(origins) {
+  const tags = originTags(origins);
+  const labels = new Map();
+  const scopes = new Map();
+  const lone = origins.length === 1;
+  for (const origin of origins) {
+    const tag = tags.get(origin);
+    labels.set(origin, lone && origin.provider === undefined ? undefined : tag);
+    scopes.set(origin, lone ? undefined : tag);
+  }
+  return { tags, labels, scopes };
+}
+
+/**
+ * Turn one backend model into a catalog entry for this route. `label` is the
+ * title suffix and `scope` the id scope (both `undefined` for a single-origin
+ * catalog), so in a multi-origin catalog the id, the title and the origin the
+ * id routes to are derived from the same tag: `Qwen4-35B-A3B#local-basalt`
+ * is always titled `Qwen4-35B-A3B (local-basalt)` and never handed to another
+ * origin when origins are added, reordered or dropped out of the video group.
+ * `upstreamId` keeps the name the backend itself answers to.
+ */
+function catalogEntry(origin, base, label, scope) {
+  return {
+    ...base,
+    id: scope === undefined ? base.id : `${base.id}#${scope}`,
+    name: `${base.name}${originSuffix(label)}`,
+    origin,
+    upstreamId: base.id,
+  };
 }
 
 /** Stable label for one origin: its provider name, else the endpoint it reads. */
@@ -670,6 +731,124 @@ export function createVideoAdapter(deps) {
       }
     }
 
+    /** The force ticks that currently count: a tick only counts while allowed. */
+    #activeForced() {
+      const forced = this.#forced();
+      return forced.allowed ? forced.set : new Set();
+    }
+
+    /**
+     * Build one catalog entry: merge the upstream profile, scope the id and
+     * title to the origin, and carry the video tag when the origin declares
+     * or the tick forces the model. `scope` is the id scope (`undefined`
+     * keeps the bare backend id) and `label` the title suffix (`undefined`
+     * keeps the bare name).
+     */
+    async #composeEntry(origin, base, active, label, scope) {
+      let entry = catalogEntry(origin, await this.#upstream(origin, base), label, scope);
+      // A forced model carries the video tag in the picker, matching the
+      // gate — the tick is the person's declaration that it takes video.
+      if (treatedAsVideo(origin, base, active)) entry = markForcedVideo(entry);
+      return entry;
+    }
+
+    /** The raw model lists this build remembers for one origin, or `[]`. */
+    #rawModels(origin) {
+      return this.#raw.find((result) => result.origin === origin)?.models ?? [];
+    }
+
+    /**
+     * Map a catalog id back to its origin and the backend id the origin
+     * answers to. A scoped id (`Qwen4-35B-A3B#litellm`) names its origin
+     * outright — the longest matching tag wins, so a backend id that itself
+     * contains `#tag` is not split early. A plain backend id from before ids
+     * were scoped keeps the old rule: the first origin that keeps the model,
+     * else the first origin that advertises it, else the first origin. `base`
+     * is the last known raw model the id names, when a build remembered one.
+     */
+    #resolveId(model) {
+      const scope = catalogScope(origins);
+      let best;
+      for (const origin of origins) {
+        const tag = scope.scopes.get(origin);
+        if (tag === undefined || !model.endsWith(`#${tag}`)) continue;
+        if (best === undefined || tag.length > best.tag.length) best = { origin, tag };
+      }
+      if (best !== undefined) {
+        const upstreamId = model.slice(0, model.length - best.tag.length - 1);
+        return {
+          origin: best.origin,
+          upstreamId,
+          tag: best.tag,
+          base: this.#rawModels(best.origin).find((candidate) => candidate.id === upstreamId),
+        };
+      }
+      if (origins.length === 1) {
+        const origin = origins[0];
+        return {
+          origin,
+          upstreamId: model,
+          tag: undefined,
+          base: this.#rawModels(origin).find((candidate) => candidate.id === model),
+        };
+      }
+      const active = this.#activeForced();
+      let firstAdvertised;
+      let kept;
+      for (const origin of origins) {
+        const base = this.#rawModels(origin).find((candidate) => candidate.id === model);
+        if (base === undefined) continue;
+        if (firstAdvertised === undefined) firstAdvertised = { origin, upstreamId: model, base };
+        if (kept === undefined && originKeeps(origin, base, active)) kept = { origin, upstreamId: model, base };
+      }
+      return kept ?? firstAdvertised ?? { origin: origins[0], upstreamId: model };
+    }
+
+    /**
+     * The entry a stale selection names — a tick was removed, the model
+     * stopped declaring video, its origin is in failure backoff, or its
+     * origin left the list. The title carries the origin label the current
+     * catalog would give it, and the id is rebuilt with the same scope the
+     * selection already had, so the label, the picker's selection and the
+     * origin the request goes to keep naming one model.
+     */
+    async #entryFor(model) {
+      const active = this.#activeForced();
+      const scope = catalogScope(origins);
+      const { origin, upstreamId, tag, base } = this.#resolveId(model);
+      const source = base ?? { provider: providerId, id: upstreamId, name: upstreamId, inputModalities: BASE_INPUT_MODALITIES };
+      return this.#composeEntry(origin, source, active, scope.labels.get(origin), tag);
+    }
+
+    /**
+     * Resolve a selected model id to the catalog entry that serves it: the
+     * built entry when the id is in the catalog, else a rebuild attempt, else
+     * the stale entry `#entryFor` maps from the id and the last known model
+     * lists. `resolveModel` and the request path both use this, so the model
+     * the picker describes and the origin the request is sent to cannot
+     * disagree.
+     */
+    async #target(model, signal) {
+      const known = this.#byId.get(model);
+      if (known !== undefined) return known;
+      try {
+        await this.#catalogModels(signal);
+      } catch {
+        // The catalog can be down while the endpoint itself still answers.
+      }
+      const refreshed = this.#byId.get(model);
+      if (refreshed !== undefined) return refreshed;
+      return this.#entryFor(model);
+    }
+
+    /** The origin and backend id for a model id, synchronously. */
+    #ownerFor(model) {
+      const known = this.#byId.get(model);
+      if (known !== undefined) return { origin: known.origin, upstreamId: known.upstreamId };
+      const { origin, upstreamId } = this.#resolveId(model);
+      return { origin, upstreamId };
+    }
+
     providerInfo(provider) {
       return { id: provider, name: providerName };
     }
@@ -709,7 +888,6 @@ export function createVideoAdapter(deps) {
         this.#forcedSignature = forced.signature;
       }
       if (this.#catalog !== undefined && Date.now() - this.#catalogAt < CATALOG_TTL_MS) return this.#catalog;
-      const usedIds = new Set();
       const byId = new Map();
       const entries = [];
       const failures = [];
@@ -717,6 +895,7 @@ export function createVideoAdapter(deps) {
       // leaves the ticks stored but stops them from making a model video-capable.
       const active = forced.allowed ? forced.set : new Set();
       const now = Date.now();
+      const scope = catalogScope(origins);
       const endpoints = new Set(origins.map((origin) => trimBase(origin.baseURL)));
       // Forget snapshots for endpoints this configuration no longer routes to.
       for (const endpoint of this.#lastGood.keys()) {
@@ -750,14 +929,13 @@ export function createVideoAdapter(deps) {
       const answered = this.#raw.length;
       for (const result of results) {
         if (result === undefined) continue;
+        const label = scope.labels.get(result.origin);
+        const scopeTag = scope.scopes.get(result.origin);
         for (const base of result.models) {
           if (!originKeeps(result.origin, base, active)) continue;
-          let entry = catalogEntry(result.origin, await this.#upstream(result.origin, base), usedIds);
-          // A forced model carries the video tag in the picker, matching the
-          // gate — the tick is the person's declaration that it takes video.
-          if (treatedAsVideo(result.origin, base, active)) entry = markForcedVideo(entry);
+          const entry = await this.#composeEntry(result.origin, base, active, label, scopeTag);
           entries.push(entry);
-          byId.set(entry.id, { origin: entry.origin, upstreamId: entry.upstreamId });
+          byId.set(entry.id, entry);
         }
       }
       // Throw only when no origin could be read at all — not when every
@@ -782,18 +960,31 @@ export function createVideoAdapter(deps) {
      * could keep the old list alive: the catalog TTL window and the failure
      * backoff, so every origin is probed again immediately. Endpoints that
      * left the list lose their retained snapshots on the next catalog pass.
+     *
+     * A scan that found no provider must not wipe the origin list: the
+     * default endpoint(s) `fallbackRows` carries replace the empty result,
+     * and when even those are empty the current origins stay. Replacing the
+     * list with `[]` would leave the catalog with nothing to probe and make
+     * every model request fail with an undefined error.
      * @param rows - raw detected origin rows, normalized like config origins.
+     * @param fallbackRows - the origins a fresh start with no detection uses
+     *   (the plugin default), adopted when detection found none.
      * @returns {{ added: string[], removed: string[] }} endpoint labels that
      *   appeared or disappeared, for the rescan's log line.
      */
-    adoptDetectedOrigins(rows) {
-      const next = (Array.isArray(rows) ? rows : [])
+    adoptDetectedOrigins(rows, fallbackRows = []) {
+      const normalize = (list) => (Array.isArray(list) ? list : [])
         .filter((row) => row !== null && typeof row === "object")
         .map((row) => normalizeOrigin(row, config));
+      let next = normalize(rows);
+      if (next.length === 0) next = normalize(fallbackRows);
+      if (next.length === 0) next = origins;
       const label = (origin) => (origin.provider === undefined ? origin.baseURL : `${origin.provider} (${origin.baseURL})`);
       const before = new Map(origins.map((origin) => [trimBase(origin.baseURL), origin]));
       origins = next;
       this.#catalog = undefined;
+      this.#byId = new Map();
+      this.#raw = [];
       this.#failures.clear();
       const after = new Set(next.map((origin) => trimBase(origin.baseURL)));
       return {
@@ -844,16 +1035,14 @@ export function createVideoAdapter(deps) {
      * tick only counts while `video.force` allows forcing.
      */
     isForcedVideo(modelId) {
-      const target = this.#byId.get(modelId);
-      if (target === undefined) return false;
+      const target = this.#ownerFor(modelId);
       const forced = this.#forced();
       return forced.allowed && forced.set.has(forceKey(target.origin, target.upstreamId));
     }
 
     /** Whether this route treats a model as video-capable, declared or ticked. */
     acceptsVideo(modelId) {
-      const target = this.#byId.get(modelId);
-      if (target === undefined) return false;
+      const target = this.#ownerFor(modelId);
       if (target.origin.force) return true;
       return this.isForcedVideo(modelId);
     }
@@ -871,9 +1060,7 @@ export function createVideoAdapter(deps) {
     }
 
     async resolveModel(provider, model, signal) {
-      const entries = await this.#catalogModels(signal);
-      const found = entries.find((entry) => entry.id === model);
-      const base = found ?? { provider, id: model, name: model, inputModalities: BASE_INPUT_MODALITIES };
+      const base = await this.#target(model, signal);
       const isVideo = Array.isArray(base.inputModalities) && base.inputModalities.includes("video");
       return {
         provider,
@@ -901,21 +1088,8 @@ export function createVideoAdapter(deps) {
       return this.#generate(options);
     }
 
-    async #originFor(model, signal) {
-      const known = this.#byId.get(model);
-      if (known !== undefined) return known;
-      try {
-        await this.#catalogModels(signal);
-      } catch {
-        // The catalog can be down while the endpoint itself still answers.
-      }
-      const refreshed = this.#byId.get(model);
-      if (refreshed !== undefined) return refreshed;
-      return { origin: origins[0], upstreamId: model };
-    }
-
     async *#generate(options) {
-      const target = await this.#originFor(options.model, options.signal);
+      const target = await this.#target(options.model, options.signal);
       const body = await serializeRequest(options, deps);
       // The picker may have handed us a disambiguated catalog id; the backend
       // only knows the model name it advertised.

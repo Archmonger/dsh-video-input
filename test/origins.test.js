@@ -133,7 +133,7 @@ test("catalog aggregates origins, suffixes names, dedupes ids, filters by modali
     "Qwen4-35B-A3B (local-basalt)",
     "Video-Only-Backend-Model (litellm)",
   ]);
-  assert.equal(byName.get("Qwen4-35B-A3B (local-basalt)").id, "Qwen4-35B-A3B");
+  assert.equal(byName.get("Qwen4-35B-A3B (local-basalt)").id, "Qwen4-35B-A3B#local-basalt");
   assert.equal(byName.get("Qwen4-35B-A3B (litellm)").id, "Qwen4-35B-A3B#litellm");
   assert.deepEqual(byName.get("Qwen4-35B-A3B (local-basalt)").badge, { text: "video", tone: "info" });
   for (const model of models) assert.equal(model.provider, "video-compatible");
@@ -326,4 +326,147 @@ test("force only permits ticking; it does not make every model video-capable", a
   assert.deepEqual(deniedModels.map((model) => model.name), ["Declared-Video (local-basalt)"]);
   assert.equal(denied.isForcedVideo("text-only"), false);
   assert.equal((await denied.describeOrigins()).allowed, false);
+});
+
+test("an origin-scoped id names its origin outright and survives origin reordering", async (t) => {
+  const seen = [];
+  const makeOrigin = (name) => listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    if (req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        seen.push({ origin: name, model: JSON.parse(body).model });
+        chatStream(res);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const basalt = await makeOrigin("local-basalt");
+  const litellm = await makeOrigin("litellm");
+  t.after(() => Promise.all([close(basalt.server), close(litellm.server)]));
+
+  const adapter = adapterFor([
+    { provider: "local-basalt", baseURL: basalt.baseURL },
+    { provider: "litellm", baseURL: litellm.baseURL },
+  ]);
+  const names = new Map((await adapter.listModels("video-compatible")).map((model) => [model.id, model.name]));
+  assert.equal(names.get("Qwen4-35B-A3B#local-basalt"), "Qwen4-35B-A3B (local-basalt)");
+  assert.equal(names.get("Qwen4-35B-A3B#litellm"), "Qwen4-35B-A3B (litellm)");
+
+  // A Refresh reorders the detected list: the same id keeps naming the same
+  // origin and title, and the backend still receives its own model name.
+  adapter.adoptDetectedOrigins([
+    { provider: "litellm", baseURL: litellm.baseURL },
+    { provider: "local-basalt", baseURL: basalt.baseURL },
+  ]);
+  const reordered = new Map((await adapter.listModels("video-compatible")).map((model) => [model.id, model.name]));
+  assert.equal(reordered.get("Qwen4-35B-A3B#local-basalt"), "Qwen4-35B-A3B (local-basalt)");
+  assert.equal(reordered.get("Qwen4-35B-A3B#litellm"), "Qwen4-35B-A3B (litellm)");
+
+  await collect(adapter.stream({
+    model: "Qwen4-35B-A3B#litellm",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }));
+  await collect(adapter.stream({
+    model: "Qwen4-35B-A3B#local-basalt",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }));
+  assert.deepEqual(seen, [
+    { origin: "litellm", model: "Qwen4-35B-A3B" },
+    { origin: "local-basalt", model: "Qwen4-35B-A3B" },
+  ]);
+});
+
+test("removing a tick keeps a scoped selection on the origin its id names", async (t) => {
+  const seen = [];
+  const basalt = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    if (req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        seen.push({ origin: "local-basalt", model: JSON.parse(body).model });
+        chatStream(res);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const litellm = await listen((req, res) => {
+    if (req.url === "/v1/models") {
+      return json(res, catalog([
+        { id: "Qwen4-35B-A3B", name: "Qwen4-35B-A3B", architecture: { input_modalities: ["text", "image"] } },
+      ]));
+    }
+    if (req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        seen.push({ origin: "litellm", model: JSON.parse(body).model });
+        chatStream(res);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => Promise.all([close(basalt.server), close(litellm.server)]));
+
+  const config = { force: true, forceModels: ["litellm:Qwen4-35B-A3B"] };
+  const adapter = adapterFor([
+    { provider: "local-basalt", baseURL: basalt.baseURL },
+    { provider: "litellm", baseURL: litellm.baseURL },
+  ], config);
+  const ticked = await adapter.listModels("video-compatible");
+  assert.deepEqual(
+    ticked.map((model) => [model.id, model.name]),
+    [
+      ["Qwen4-35B-A3B#local-basalt", "Qwen4-35B-A3B (local-basalt)"],
+      ["Qwen4-35B-A3B#litellm", "Qwen4-35B-A3B (litellm)"],
+    ],
+  );
+
+  // The person removes the tick: the litellm entry drops out of the catalog.
+  // The selection still names litellm, so it must keep reading and routing
+  // as the litellm model — not silently fall to the first origin.
+  config.forceModels.length = 0;
+  const after = await adapter.listModels("video-compatible");
+  assert.deepEqual(after.map((model) => model.id), ["Qwen4-35B-A3B#local-basalt"]);
+  const info = await adapter.resolveModel("video-compatible", "Qwen4-35B-A3B#litellm");
+  assert.equal(info.name, "Qwen4-35B-A3B (litellm)");
+  assert.equal(info.inputModalities.includes("video"), false);
+  assert.equal(adapter.acceptsVideo("Qwen4-35B-A3B#litellm"), false);
+
+  await collect(adapter.stream({
+    model: "Qwen4-35B-A3B#litellm",
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  }));
+  assert.deepEqual(seen, [{ origin: "litellm", model: "Qwen4-35B-A3B" }]);
+});
+
+test("adoptDetectedOrigins falls back to the default origins when detection finds none", async (t) => {
+  const server = await listen((req, res) => {
+    if (req.url === "/v1/models") return json(res, catalog([videoModel("Qwen4-35B-A3B")]));
+    res.writeHead(404).end();
+  });
+  t.after(() => close(server.server));
+
+  const adapter = adapterFor([], { baseURL: server.baseURL, origin: "default" });
+  const names = async () => (await adapter.listModels("video-compatible")).map((model) => model.name);
+  assert.deepEqual(await names(), ["Qwen4-35B-A3B (default)"]);
+
+  // Empty detection adopts the fallback rows the plugin starts with.
+  adapter.adoptDetectedOrigins([], [{ provider: "fallback", baseURL: server.baseURL }]);
+  assert.deepEqual(await names(), ["Qwen4-35B-A3B (fallback)"]);
+
+  // An empty scan with no fallback keeps the current origins rather than
+  // wiping them to [] (which would fail every catalog request).
+  adapter.adoptDetectedOrigins([], []);
+  assert.deepEqual(await names(), ["Qwen4-35B-A3B (fallback)"]);
+  assert.deepEqual(adapter.adoptDetectedOrigins([], []), { added: [], removed: [] });
+
+  // A non-empty detection still wins over the fallback.
+  adapter.adoptDetectedOrigins([{ provider: "detected", baseURL: server.baseURL }], [{ provider: "fallback", baseURL: server.baseURL }]);
+  assert.deepEqual(await names(), ["Qwen4-35B-A3B (detected)"]);
 });

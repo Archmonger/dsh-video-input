@@ -31,7 +31,7 @@ import {
   isUrl,
   downloadToTemp,
 } from "./watch-core.js";
-import { createVideoAdapter, hideOriginGroups } from "./video-adapter.js";
+import { createVideoAdapter, hideOriginGroups, resolveOrigins } from "./video-adapter.js";
 
 // Settings schema for the plugin's own page in the DSH settings menu.
 //
@@ -843,7 +843,11 @@ export function apply(ctx, config = {}) {
               const fresh = detectOrigins(ctx);
               const current = videoAdapter;
               if (!current || typeof current.adoptDetectedOrigins !== "function") return null;
-              return current.adoptDetectedOrigins(fresh);
+              // Detection can come back empty (no configured provider, or the
+              // provider registry has nothing to share yet). Fall back to the
+              // default endpoint a fresh start would route through instead of
+              // letting the scan delete every origin.
+              return current.adoptDetectedOrigins(fresh, resolveOrigins(videoCfg));
             };
           }
           const providerId = videoCfg.provider ?? "video-compatible";
