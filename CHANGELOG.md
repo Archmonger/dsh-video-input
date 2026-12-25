@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.0] - 2026-12-24
+
 - `engines.dsh` now accepts `0.4.0-alpha.1` up to `< 0.5.0-0` (range widened from
   `>=0.2.0-0 <0.4.0-0`). Every host and client surface the plugin uses was
   verified unchanged or additive-only between `dsh-v0.3.0-rc.5` and
