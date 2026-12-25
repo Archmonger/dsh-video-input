@@ -40,6 +40,7 @@ Two conveniences ride along with that route:
 
 ## Requirements
 
+- DSH `>=0.2.0-0 <0.5.0-0` (declared via `engines.dsh`; verified against 0.2.x, 0.3.x and 0.4.0-alpha.1).
 - `ffmpeg` + `ffprobe` on `PATH` (frames mode; also used for metadata).
 - **For native video:** one or more OpenAI-compatible servers whose `/v1/models` advertises `architecture.input_modalities` including `video`. Their endpoints are auto-detected from the providers you configured in DSH; a `video.baseURL`/`video.origins` override is only needed for a server DSH does not know about (the built-in default is `http://127.0.0.1:8080/v1`). A server that omits the field entirely (litellm and plain llama.cpp builds do) is treated as text + image, not guessed as video-capable — tick the model in **Settings → Video Input** (with *Allow forcing video mode* on) or set `force: true` on its origin row.
 - **For audio transcription (optional):**

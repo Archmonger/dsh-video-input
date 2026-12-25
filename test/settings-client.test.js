@@ -236,3 +236,26 @@ test("the label slot leaves other providers' names untouched", () => {
   assert.equal(textOf(noBadge), "text-only local-basalt");
   assert.deepEqual(tagTones(noBadge), ["neutral"]);
 });
+
+test("a scoped id decides the origin tag, so the model's own parentheses stay and the label cannot disagree", () => {
+  const client = loadClient({ require: (specifier) => specifier === "react" ? reactStub() : primitivesStub() });
+  const scoped = renderLabel(client, {
+    provider: { id: "video-compatible", name: "Video Compatible Models" },
+    model: { id: "Auto (Prefer Smart)#local-basalt", name: "Auto (Prefer Smart) (local-basalt)" },
+    placement: "option",
+    selected: false,
+  });
+  assert.equal(textOf(scoped), "Auto (Prefer Smart) local-basalt");
+  assert.deepEqual(tagTones(scoped), ["neutral"]);
+
+  // A title whose suffix does not match the scoped tag keeps its full name
+  // and shows no origin tag: the tag never contradicts the routed origin.
+  const mismatch = renderLabel(client, {
+    provider: { id: "video-compatible", name: "Video Compatible Models" },
+    model: { id: "M#litellm", name: "M (local-basalt)" },
+    placement: "option",
+    selected: false,
+  });
+  assert.equal(textOf(mismatch), "M (local-basalt)");
+  assert.deepEqual(tagTones(mismatch), []);
+});

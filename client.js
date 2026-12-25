@@ -494,9 +494,22 @@ window.__ModuleLoader__.load({
      * every field the adapter did not declare), so the label slot parses it
      * back to render the origin as its own tag. A name without the suffix —
      * or an empty label — comes back untouched.
+     *
+     * When the id is origin-scoped (`Qwen4-35B-A3B#local-basalt`) the scope
+     * is the authority: only the matching ` (label)` suffix is stripped, so
+     * a model whose own name ends in parentheses keeps it and the label can
+     * never disagree with the origin the id routes to.
      */
-    function splitOriginLabel(name) {
+    function splitOriginLabel(name, id) {
       if (typeof name !== "string") return { name: String(name ?? ""), origin: undefined };
+      if (typeof id === "string" && id.includes("#")) {
+        const tag = id.slice(id.lastIndexOf("#") + 1);
+        const suffix = ` (${tag})`;
+        if (tag.length > 0 && name.endsWith(suffix)) {
+          return { name: name.slice(0, name.length - suffix.length), origin: tag };
+        }
+        return { name, origin: undefined };
+      }
       const match = /^(.*) \(([^()]*)\)$/.exec(name);
       if (match === null || match[2].length === 0) return { name, origin: undefined };
       return { name: match[1], origin: match[2] };
@@ -524,7 +537,7 @@ window.__ModuleLoader__.load({
     function ModelLabel({ provider, model, placement }) {
       const onTrigger = placement === "trigger";
       const videoGroup = provider?.id === videoProviderId;
-      const parts = videoGroup ? splitOriginLabel(model.name) : { name: model.name, origin: undefined };
+      const parts = videoGroup ? splitOriginLabel(model.name, model.id) : { name: model.name, origin: undefined };
       const badge = model.badge;
       const badgeNode = badge === undefined
         ? null

@@ -186,3 +186,46 @@ test("an explicit baseURL pins the origin list against a rescan", async () => {
     await other.close();
   }
 });
+
+test("a rescan that detects no provider keeps the default endpoint instead of an empty list", async () => {
+  // No configured provider, so detection finds nothing both at start and on
+  // Refresh. The built-in default endpoint must survive the empty scan — an
+  // empty origin list makes every catalog request fail with an undefined error.
+  const { ctx, routes } = fakeContext({
+    settings: { describe: () => [] },
+    providers: [],
+    credentials: undefined,
+  });
+  const originalFetch = globalThis.fetch;
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    if (String(url) === "http://127.0.0.1:8080/v1/models") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: "fallback", name: "Fallback", architecture: { input_modalities: ["text", "video"] } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    apply(ctx, { video: { enabled: true } });
+    const route = routes[0];
+    const refreshed = await callRoute(route, "?refresh=1");
+    assert.equal(refreshed.body.ok, true, "the catalog still answers after an empty rescan");
+    assert.deepEqual(
+      refreshed.body.value.origins.map((origin) => [origin.provider, origin.baseURL]),
+      [[null, "http://127.0.0.1:8080/v1"]],
+    );
+    assert.deepEqual(
+      refreshed.body.value.origins[0].models.map((model) => [model.id, model.video]),
+      [["fallback", true]],
+    );
+    assert.deepEqual(requested, ["http://127.0.0.1:8080/v1/models"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
